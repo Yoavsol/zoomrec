@@ -1,8 +1,14 @@
 # zoomrec
 
-Record a Zoom meeting on a Mac with one command, and keep using the Mac while it records.
+**Record a Zoom meeting on a Mac with one command, and keep using the Mac while it records.**
 
-```
+![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-3776AB?logo=python&logoColor=white)
+![macOS 13+](https://img.shields.io/badge/macOS-13%2B-000000?logo=apple&logoColor=white)
+[![MIT License](https://img.shields.io/badge/License-MIT-2EA44F)](LICENSE)
+
+[Setup](#setup) · [Usage](#use) · [Limitations](#known-limitations) · [Development](#for-developers-running-the-tests)
+
+```bash
 zoomrec 100
 ```
 
@@ -10,7 +16,7 @@ This opens OBS, records the Zoom app for 100 minutes, then stops and saves the v
 The number is how many minutes to record, and it can be any whole number from 1 up. For example,
 `zoomrec 5` records for 5 minutes and `zoomrec 120` records for 2 hours.
 
-Press `Ctrl+E` to stop early. The recording is still saved.
+Press **Ctrl+E** to stop early. The recording is still saved.
 
 ## What it does
 
@@ -33,7 +39,7 @@ Press `Ctrl+E` to stop early. The recording is still saved.
 
 ## How it works
 
-```
+```text
 zoomrec  <-- WebSocket (127.0.0.1) -->  OBS  <-- picture + sound --  Zoom
 ```
 
@@ -42,7 +48,7 @@ OBS's built-in WebSocket server.
 
 ## Setup
 
-You need:
+### Requirements
 
 - A Mac with macOS 13 or later. Windows and Linux aren't supported.
 - [OBS](https://obsproject.com)
@@ -51,7 +57,7 @@ You need:
 
 Tested on an Apple Silicon Mac with macOS 26 and OBS 33.
 
-**In OBS (once):**
+### Configure OBS (once)
 
 1. Create a dedicated scene for Zoom and select it. Add a **macOS Screen Capture** source and
    keep that name. Set **Method** to **Application Capture** and **Application** to **Zoom**.
@@ -63,9 +69,11 @@ Tested on an Apple Silicon Mac with macOS 26 and OBS 33.
 3. Open **Tools > WebSocket Server Settings**, tick **Enable WebSocket server**, and
    keep authentication on.
 
-**In Terminal, from this folder:**
+### Install
 
-```
+In Terminal, from this folder:
+
+```bash
 python3 -m venv ~/.zoomrec
 ~/.zoomrec/bin/pip install .
 echo 'alias zoomrec="$HOME/.zoomrec/bin/zoomrec"' >> ~/.zshrc
@@ -114,7 +122,7 @@ You don't need these for normal use.
 You don't need this to use `zoomrec`. If you change the code, the tests check that its main
 parts still work. They take under a second and don't need OBS or Zoom.
 
-```
+```bash
 python3 -m venv .venv
 .venv/bin/pip install -e '.[dev]'
 .venv/bin/pytest
@@ -122,3 +130,7 @@ python3 -m venv .venv
 
 The second line installs `zoomrec` and pytest, the tool that runs the tests. The third line runs
 every test in the `tests` folder.
+
+---
+
+Found a bug or have an idea? [Open an issue](https://github.com/Yoavsol/zoomrec/issues).
