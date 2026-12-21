@@ -1,6 +1,7 @@
 # zoomrec
 
-**Record a Zoom meeting on a Mac with one command, and keep using the Mac while it records.**
+**Record Zoom meetings on your Mac with one command, without interrupting your workflow
+.**
 
 ![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-3776AB?logo=python&logoColor=white)
 ![macOS 13+](https://img.shields.io/badge/macOS-13%2B-000000?logo=apple&logoColor=white)
