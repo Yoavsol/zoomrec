@@ -1,0 +1,314 @@
+"""Record a Zoom meeting with OBS for a set number of minutes.
+
+OBS does the recording. This script is a remote control: it starts OBS,
+checks that recording really began, warns if the sound or picture is lost, and stops.
+"""
+
+import argparse
+import base64
+import contextlib
+import json
+import logging
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import termios
+import threading
+import time
+from pathlib import Path
+
+import obsws_python as obs
+from obsws_python.error import OBSSDKError, OBSSDKRequestError
+from websocket import WebSocketException
+
+OBS_CONFIG = Path.home() / (
+    "Library/Application Support/obs-studio/plugin_config/obs-websocket/config.json"
+)
+QUIET = 0.001  # Peak level below this (-60 dB) counts as silence. 1.0 is the loudest.
+NO_PICTURE_LIMIT = 15  # Seconds without a picture before a warning.
+STOP_KEY = b"\x05"  # Ctrl+E, for "end". Ctrl plus a letter is that letter's number: E is 5.
+CONNECTION_ERRORS = (OSError, ValueError, WebSocketException, OBSSDKError)
+
+# The library prints full tracebacks for errors that we handle ourselves.
+logging.getLogger("obsws_python").setLevel(logging.CRITICAL + 1)
+
+
+class RecorderError(Exception):
+    """A problem to show to the user as one clear line."""
+
+
+class Alarm:
+    """Remembers when the sound (or picture) was last fine, and asks for one warning per loss."""
+
+    def __init__(self, limit, now):
+        self.limit = limit
+        self.last_fine = now
+        self.warned = False
+
+    def fine(self, now):
+        self.last_fine = now
+        self.warned = False
+
+    def should_warn(self, now):
+        if self.warned or now - self.last_fine < self.limit:
+            return False
+        self.warned = True
+        return True
+
+
+def loudest_peak(inputs, source):
+    """Return the loudest channel's peak for one source in an OBS volume message."""
+    for item in inputs:
+        if item["inputName"] == source:
+            # Each channel is [average, peak, peak before the volume slider].
+            return max((channel[1] for channel in item["inputLevelsMul"]), default=0.0)
+    return 0.0
+
+
+def has_picture(client, source):
+    """Can OBS see a window? Where it sees nothing, its picture is transparent, not black.
+
+    So a dark meeting still counts as a picture. The Mac's menu bar alone (3%) doesn't.
+    """
+    width, height = 64, 36  # A tiny screenshot is enough.
+    try:
+        shot = client.get_source_screenshot(source, "tiff", width, height, -1).image_data
+    except OBSSDKRequestError:  # OBS has nothing to take a screenshot of.
+        return False
+    # The pixels start at byte 8. Each is red, green, blue, alpha, and alpha 0 is transparent.
+    pixels = base64.b64decode(shot.split(",")[1])[8 : 8 + width * height * 4]
+    solid = sum(alpha > 127 for alpha in pixels[3::4])
+    return solid > 0.05 * width * height
+
+
+def clock(seconds):
+    minutes, seconds = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}:{minutes:02}:{seconds:02}"
+
+
+def read_settings(path=OBS_CONFIG):
+    """Read the server's port and password from OBS's own settings file."""
+    try:
+        config = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        config = {}
+    if not config.get("server_enabled", False):
+        raise RecorderError(
+            "OBS's WebSocket server is off. In OBS, open Tools > WebSocket Server "
+            "Settings, tick 'Enable WebSocket server', and click OK."
+        )
+    password = config.get("server_password", "") if config.get("auth_required") else ""
+    return {
+        "host": "127.0.0.1",  # This computer only.
+        "port": config.get("server_port", 4455),
+        "password": password,
+        "timeout": 5,
+    }
+
+
+def connect(settings, wait=40):
+    """Connect to OBS, opening it first if it isn't running."""
+    deadline = time.monotonic() + wait
+    opened = False
+    while True:
+        try:
+            client = obs.ReqClient(**settings)
+            client.get_record_status()  # Fails while OBS is still loading.
+            return client
+        except ConnectionRefusedError:
+            if not opened:
+                print("Opening OBS...")
+                if subprocess.run(["open", "-a", "OBS"], check=False).returncode != 0:
+                    raise RecorderError("Couldn't open OBS. Is it installed?")
+                opened = True
+        except CONNECTION_ERRORS as error:
+            if "identify" in str(error) or "password" in str(error):
+                raise RecorderError("OBS rejected the password. Restart OBS and try again.")
+        if time.monotonic() > deadline:
+            raise RecorderError("OBS didn't answer. Is it showing a pop-up window?")
+        time.sleep(1)
+
+
+def check_obs(client, source):
+    """Before recording: OBS is free, the meeting can be heard, and the microphone can't."""
+    if client.get_record_status().output_active:
+        raise RecorderError("OBS is already recording. Stop that recording first.")
+    names = [item["inputName"] for item in client.get_input_list().inputs]
+    if source not in names:
+        raise RecorderError(f"OBS has no source called '{source}'. Found: {', '.join(names)}")
+    if client.get_input_mute(source).input_muted:
+        raise RecorderError(f"'{source}' is muted in OBS, so the recording would be silent.")
+    channels = client.get_special_inputs()
+    for mic in (channels.mic1, channels.mic2, channels.mic3, channels.mic4):
+        if mic and not client.get_input_mute(mic).input_muted:
+            client.set_input_mute(mic, True)
+            print(f"Muted '{mic}' in OBS.")
+
+
+def is_open(app_id):
+    """Is this Mac app running? If macOS can't tell, assume that it is."""
+    script = "on run argv\nreturn application id (item 1 of argv) is running\nend run"
+    result = subprocess.run(["osascript", "-e", script, app_id], capture_output=True, text=True)
+    return result.stdout.strip() != "false"
+
+
+def refresh_capture(client, source):
+    """Make OBS look for the Zoom app again.
+
+    OBS looks for it only once, when OBS starts. If Zoom had no visible window at that
+    moment, OBS records a black, silent video and never says so.
+    """
+    settings = client.get_input_settings(source).input_settings
+    app_id = settings.get("application")
+    if settings.get("type") != 2 or not app_id:  # 2 is Application Capture.
+        return
+    if not is_open(app_id):
+        raise RecorderError(f"The app to record ({app_id}) isn't open. Join the meeting first.")
+
+    # OBS restarts a capture only if a setting changes, so flip the cursor setting and back.
+    cursor = settings.get("show_cursor", True)
+    client.set_input_settings(source, {"show_hidden_windows": True, "show_cursor": not cursor}, True)
+    client.get_input_properties_list_property_items(source, "type")  # Rebuilds OBS's list of apps.
+    time.sleep(0.5)
+    client.set_input_settings(source, {"show_cursor": cursor}, True)
+    time.sleep(1)
+
+
+def start_recording(client, wait=10):
+    """Start recording, and return only when OBS is really writing a file."""
+    client.start_record()
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        status = client.get_record_status()
+        if status.output_active and status.output_bytes > 0:
+            return
+        time.sleep(0.5)
+    if client.get_record_status().output_active:
+        stop_recording(client)
+    raise RecorderError("OBS didn't start recording. Look for an error message in OBS.")
+
+
+def stop_recording(client, wait=30):
+    """Stop, wait for OBS to finish writing the file, and return its path."""
+    path = client.stop_record().output_path
+    deadline = time.monotonic() + wait
+    while client.get_record_status().output_active:
+        if time.monotonic() >= deadline:
+            raise RecorderError(
+                "Could not confirm that OBS finished recording. Check OBS."
+            )
+        time.sleep(0.2)
+
+    return path
+
+
+def notify(message):
+    """Show a message as a Mac notification and in the Terminal."""
+    if shutil.which("osascript"):
+        script = 'on run argv\ndisplay notification (item 1 of argv) with title "zoomrec"\nend run'
+        subprocess.run(["osascript", "-e", script, message], check=False)
+    print(f"\n{message}")
+
+
+@contextlib.contextmanager
+def stop_key(terminal):
+    """While recording, Ctrl+E means stop. Ctrl+C, Z, \\ and S do nothing, so a slip can't hurt."""
+    if not os.isatty(terminal):
+        yield
+        return
+    saved = termios.tcgetattr(terminal)
+    changed = termios.tcgetattr(terminal)
+    changed[0] &= ~termios.IXON  # Ctrl+S would freeze the script.
+    changed[3] &= ~termios.ECHO  # Don't show typed keys on top of the timer.
+    changed[6][termios.VINTR] = STOP_KEY
+    changed[6][termios.VSUSP] = changed[6][termios.VQUIT] = b"\xff"  # Means "no key".
+    termios.tcsetattr(terminal, termios.TCSANOW, changed)
+    try:
+        yield
+    finally:
+        with contextlib.suppress(termios.error):  # The Terminal window may be gone.
+            termios.tcsetattr(terminal, termios.TCSAFLUSH, saved)
+
+
+def watch(client, source, sound, seconds, stop):
+    """Wait until time is up or stop is set. Return False if OBS stopped by itself."""
+    start = time.monotonic()
+    picture = Alarm(NO_PICTURE_LIMIT, start)
+    while not stop.is_set() and (elapsed := time.monotonic() - start) < seconds:
+        if not client.get_record_status().output_active:
+            return False
+        if has_picture(client, source):
+            picture.fine(time.monotonic())
+        if picture.should_warn(time.monotonic()):
+            notify("The picture is black. Leave full screen and go back to Zoom's desktop.")
+        if sound.should_warn(time.monotonic()):
+            notify(f"No sound for {sound.limit} seconds. Check Zoom and OBS.")
+        if sys.stdout.isatty():
+            print(f"\rRecording {clock(elapsed)} of {clock(seconds)}", end="", flush=True)
+        stop.wait(1)
+    return True
+
+
+def record(minutes, source, silence):
+    settings = read_settings()
+    client = connect(settings)
+    check_obs(client, source)
+    refresh_capture(client, source)
+
+    if shutil.which("caffeinate"):  # Keep the Mac awake until this script ends.
+        subprocess.Popen(["caffeinate", "-d", "-i", "-w", str(os.getpid())])
+
+    sound = Alarm(silence, time.monotonic())
+
+    def on_input_volume_meters(data):  # The library finds this function by its name.
+        if loudest_peak(data.inputs, source) > QUIET:
+            sound.fine(time.monotonic())
+
+    events = obs.EventClient(**settings, subs=obs.Subs.INPUTVOLUMEMETERS)
+    events.callback.register(on_input_volume_meters)
+
+    # From here on, the stop key or closing the Terminal window means "stop and save".
+    stop = threading.Event()
+    for name in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(name, lambda *_: stop.set())
+
+    with stop_key(sys.stdin.fileno()):
+        start_recording(client)
+        print(f"Recording for {minutes} min. Press Ctrl+E to stop early.")
+        if not watch(client, source, sound, minutes * 60, stop):
+            notify("OBS stopped recording early. Check its Output Timer and free disk space.")
+            return 1
+        notify(f"Saved to {stop_recording(client)}")
+        return 0
+
+
+def positive(text):
+    number = int(text)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return number
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="zoomrec", description=__doc__.splitlines()[0])
+    parser.add_argument("minutes", type=positive, help="how long to record")
+    parser.add_argument("--source", default="macOS Screen Capture", help="OBS source to record")
+    parser.add_argument("--silence", type=positive, default=60, help="seconds of silence before a warning")
+    args = parser.parse_args()
+
+    try:
+        return record(args.minutes, args.source, args.silence)
+    except KeyboardInterrupt:
+        return 130
+    except RecorderError as error:
+        print(f"Error: {error}", file=sys.stderr)
+    except CONNECTION_ERRORS as error:
+        notify(f"Lost contact with OBS, so check whether it's still recording. ({error})")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

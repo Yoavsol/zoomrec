@@ -1,0 +1,127 @@
+import base64
+import json
+import os
+import termios
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+import zoomrec
+from zoomrec import Alarm, RecorderError, clock, has_picture, loudest_peak, read_settings
+
+
+def test_warns_once_per_loss():
+    alarm = Alarm(limit=60, now=0)
+    assert not alarm.should_warn(now=59)
+    assert alarm.should_warn(now=60)
+    assert not alarm.should_warn(now=61)
+
+    alarm.fine(now=70)
+    assert not alarm.should_warn(now=129)
+    assert alarm.should_warn(now=130)
+
+
+@pytest.mark.parametrize(
+    "solid_rows, expected",
+    [(0, False), (1, False), (4, True), (36, True)],  # 1 row is the Mac's menu bar alone.
+)
+def test_a_black_window_is_a_picture_but_an_empty_one_is_not(solid_rows, expected):
+    solid_black, transparent = b"\0\0\0\xff", b"\0\0\0\0"
+    pixels = solid_black * 64 * solid_rows + transparent * 64 * (36 - solid_rows)
+    tiff = b"II*\0" + b"\0" * 4 + pixels + b"the TIFF's tags"
+    client = Mock()
+    client.get_source_screenshot.return_value.image_data = (
+        "data:image/tiff;base64," + base64.b64encode(tiff).decode()
+    )
+    assert has_picture(client, "Zoom") is expected
+
+
+def test_loudest_peak_uses_only_the_chosen_source():
+    inputs = [
+        {"inputName": "Mic/Aux", "inputLevelsMul": [[0.9, 0.9, 0.9]]},
+        {"inputName": "Zoom", "inputLevelsMul": [[0.1, 0.2, 0.2], [0.1, 0.3, 0.3]]},
+    ]
+    assert loudest_peak(inputs, "Zoom") == 0.3
+    assert loudest_peak(inputs, "Missing") == 0.0
+    assert loudest_peak([{"inputName": "Zoom", "inputLevelsMul": []}], "Zoom") == 0.0
+
+
+def test_clock():
+    assert clock(0) == "0:00:00"
+    assert clock(6000) == "1:40:00"
+
+
+def test_settings_come_from_the_obs_file(tmp_path):
+    path = tmp_path / "config.json"
+    config = {"server_enabled": True, "auth_required": True, "server_port": 4460, "server_password": "test"}
+    path.write_text(json.dumps(config))
+    settings = read_settings(path)
+    assert (settings["port"], settings["password"]) == (4460, "test")
+
+
+@pytest.mark.parametrize("content", [None, '{"server_enabled": false}'])
+def test_explains_when_the_server_is_off(tmp_path, content):
+    path = tmp_path / "config.json"
+    if content:
+        path.write_text(content)
+    with pytest.raises(RecorderError, match="WebSocket server is off"):
+        read_settings(path)
+
+
+def test_mutes_every_microphone():
+    client = Mock()
+    client.get_record_status.return_value.output_active = False
+    client.get_input_list.return_value.inputs = [{"inputName": "Zoom"}]
+    client.get_special_inputs.return_value = SimpleNamespace(mic1="A", mic2=None, mic3="B", mic4="C")
+    muted = {"Zoom": False, "A": False, "B": True, "C": False}
+    client.get_input_mute.side_effect = lambda name: SimpleNamespace(input_muted=muted[name])
+    zoomrec.check_obs(client, "Zoom")
+    assert [call.args for call in client.set_input_mute.call_args_list] == [("A", True), ("C", True)]
+
+
+def test_refresh_changes_a_setting_and_puts_it_back(monkeypatch):
+    monkeypatch.setattr(zoomrec, "is_open", lambda app_id: True)
+    monkeypatch.setattr(zoomrec.time, "sleep", lambda seconds: None)
+    client = Mock()
+    client.get_input_settings.return_value.input_settings = {"type": 2, "application": "us.zoom.xos"}
+    zoomrec.refresh_capture(client, "Zoom")
+    first, second = [call.args[1] for call in client.set_input_settings.call_args_list]
+    assert first == {"show_hidden_windows": True, "show_cursor": False}
+    assert second == {"show_cursor": True}
+
+
+def test_refuses_when_zoom_is_closed(monkeypatch):
+    monkeypatch.setattr(zoomrec, "is_open", lambda app_id: False)
+    client = Mock()
+    client.get_input_settings.return_value.input_settings = {"type": 2, "application": "us.zoom.xos"}
+    with pytest.raises(RecorderError, match="isn't open"):
+        zoomrec.refresh_capture(client, "Zoom")
+
+
+def test_stop_recording_waits_for_obs(monkeypatch):
+    monkeypatch.setattr(zoomrec.time, "sleep", lambda seconds: None)
+    client = Mock()
+    client.stop_record.return_value.output_path = "lecture.mkv"
+    client.get_record_status.side_effect = [
+        SimpleNamespace(output_active=True),
+        SimpleNamespace(output_active=False),
+    ]
+    assert zoomrec.stop_recording(client) == "lecture.mkv"
+    client.stop_record.assert_called_once()
+
+
+def test_stop_recording_reports_timeout():
+    client = Mock()
+    client.stop_record.return_value.output_path = "lecture.mkv"
+    client.get_record_status.return_value.output_active = True
+    with pytest.raises(RecorderError, match="Could not confirm"):
+        zoomrec.stop_recording(client, wait=0)
+
+
+def test_stop_key_is_ctrl_e_only_while_recording():
+    _, terminal = os.openpty()
+    before = termios.tcgetattr(terminal)
+    with zoomrec.stop_key(terminal):
+        assert termios.tcgetattr(terminal)[6][termios.VINTR] == b"\x05"
+    assert termios.tcgetattr(terminal) == before

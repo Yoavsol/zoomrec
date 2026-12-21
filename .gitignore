@@ -1,0 +1,11 @@
+__pycache__/
+*.egg-info/
+build/
+.venv/
+.pytest_cache/
+.DS_Store
+
+# Never publish recordings
+*.mov
+*.mkv
+*.mp4
