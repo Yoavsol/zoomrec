@@ -110,6 +110,7 @@ def sent(client):
 @pytest.fixture(autouse=True)
 def zoom_is_open(monkeypatch):
     monkeypatch.setattr(zoomrec, "is_open", lambda app_id: True)
+    monkeypatch.setattr(zoomrec, "is_put_away", lambda app_id, title: False)
     monkeypatch.setattr(zoomrec.time, "sleep", lambda seconds: None)
 
 
@@ -211,6 +212,40 @@ def test_the_held_picture_is_never_an_empty_one(monkeypatch, tmp_path):
     assert (tmp_path / "still.jpg").read_text() == "meeting"
 
 
+def run_watch(monkeypatch, seconds, put_away=False):
+    """Watch a recording that shows one letter per second, where "-" is no picture."""
+    now, warnings = [0], []
+    monkeypatch.setattr(zoomrec.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(zoomrec, "notify", warnings.append)
+    camera = Mock()
+    camera.still.look.side_effect = lambda: None if seconds[now[0]] == "-" else seconds[now[0]]
+    camera.is_put_away.return_value = put_away
+    camera.advice.return_value = "No picture"
+    stop = Mock()
+    stop.is_set.return_value = False
+    stop.wait.side_effect = lambda _: now.__setitem__(0, now[0] + 1)
+    sound = Mock()
+    sound.should_warn.return_value = False
+    assert zoomrec.watch(Mock(), camera, sound, len(seconds), stop) is True
+    return camera, warnings
+
+
+@pytest.mark.parametrize(
+    "seconds, put_away, expected",
+    [
+        ("A" * 60, False, []),  # A slide that nobody changes.
+        ("A" * 60, None, []),  # The same, and macOS won't say if Zoom is minimized.
+        ("A" * 60, True, ["Zoom is minimized"]),  # Once, not every 15 seconds.
+        ("AB" + "-" * 58, False, ["No picture"]),
+        ("AB" + "-" * 10 + "CD" * 24, False, []),  # A long look at Mission Control.
+    ],
+)
+def test_warns_only_when_the_picture_is_really_lost(monkeypatch, seconds, put_away, expected):
+    _, warnings = run_watch(monkeypatch, seconds, put_away)
+    assert [text[: len(start)] for text, start in zip(warnings, expected)] == expected
+    assert len(warnings) == len(expected)
+
+
 @pytest.mark.parametrize(
     "seconds, restarts",
     [
@@ -221,18 +256,20 @@ def test_the_held_picture_is_never_an_empty_one(monkeypatch, tmp_path):
     ],
 )
 def test_wakes_zoom_only_if_it_froze(monkeypatch, seconds, restarts):
-    now = [0]
-    monkeypatch.setattr(zoomrec.time, "monotonic", lambda: now[0])
-    camera = Mock()
-    camera.still.look.side_effect = lambda: None if seconds[now[0]] == "-" else seconds[now[0]]
-    camera.is_put_away.return_value = False
-    stop = Mock()
-    stop.is_set.return_value = False
-    stop.wait.side_effect = lambda _: now.__setitem__(0, now[0] + 1)
-    sound = Mock()
-    sound.should_warn.return_value = False
-    assert zoomrec.watch(Mock(), camera, sound, len(seconds), stop) is True
+    camera, _ = run_watch(monkeypatch, seconds)
     assert camera.restart.call_count == restarts
+
+
+@pytest.mark.parametrize("put_away, message", [(True, "minimized or hidden"), (None, "Accessibility")])
+def test_checks_for_a_minimized_zoom_before_recording(monkeypatch, capsys, put_away, message):
+    monkeypatch.setattr(zoomrec, "is_put_away", lambda app_id, title: put_away)
+    camera = Camera(fake_obs(ZOOM_WINDOWS), "Zoom")
+    if put_away:
+        with pytest.raises(RecorderError, match=message):
+            camera.aim()
+    else:
+        camera.aim()
+        assert message in capsys.readouterr().out
 
 
 def test_stop_recording_waits_for_obs(monkeypatch):

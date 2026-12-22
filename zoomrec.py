@@ -78,6 +78,26 @@ def loudest_peak(inputs, source):
     return 0.0
 
 
+def is_put_away(app_id, title):
+    """Is this window minimized, or its app hidden? None if macOS won't say.
+
+    It answers only if the Terminal is allowed under Privacy & Security > Accessibility.
+    """
+    script = """on run argv
+        tell application "System Events" to tell (first process whose bundle identifier is item 1 of argv)
+            if not visible then return true
+            return (value of attribute "AXMinimized" of (windows whose name is item 2 of argv)) contains true
+        end tell
+    end run"""
+    try:
+        result = subprocess.run(
+            ["osascript", "-e", script, app_id, title], capture_output=True, text=True, timeout=10
+        )
+    except subprocess.TimeoutExpired:  # macOS is asking for permission, and nobody has answered.
+        return None
+    return {"true": True, "false": False}.get(result.stdout.strip())
+
+
 def look(client, source):
     """Return a tiny copy of what OBS sees, or None if it sees no window.
 
@@ -214,7 +234,25 @@ class Camera:
             )
             for name in sorted({name for name in names.values() if name.lower().startswith("[zoom")}):
                 print(f'  --window "{name}"')
+        put_away = self.is_put_away(names)
+        if put_away:
+            raise RecorderError(
+                "Zoom's window is minimized or hidden, so its picture is frozen. Open it first. "
+                "It can stay behind other windows or on another desktop."
+            )
+        if put_away is None:
+            print(
+                "Note: zoomrec can't warn you if Zoom gets minimized. To allow that, turn on your\n"
+                "terminal app in System Settings > Privacy & Security > Accessibility."
+            )
         self.restart()
+
+    def is_put_away(self, names=None):
+        """Is the meeting's window minimized or hidden? Then Zoom stops drawing it."""
+        if not self.window:
+            return False
+        name = (names or self.window_names()).get(self.window, "")
+        return is_put_away(self.app_id, name.split("] ", 1)[-1])
 
     def follow(self):
         """While recording: if the meeting moved to another window, go after it."""
@@ -241,6 +279,12 @@ class Camera:
                 self.still.add()
         elif not self.window and self.still.on:  # It would show around Zoom's smaller windows.
             self.still.remove()
+
+    def advice(self):
+        """What to do when there's no picture."""
+        if self.window:
+            return "No picture. Open Zoom's meeting window, and leave its minimal view."
+        return "The picture is black. Leave full screen and go back to Zoom's desktop."
 
     def release(self):
         """After recording: leave OBS as the README sets it up."""
@@ -397,16 +441,20 @@ def watch(client, camera, sound, seconds, stop):
             followed = time.monotonic()
         pixels = camera.still.look()
         now = time.monotonic()
-        if pixels:
-            picture.fine(now)
         if pixels and pixels != last:
+            picture.fine(now)
             back = now if last is None else None
         elif pixels and back and now - back >= FROZEN_LIMIT:
             camera.restart()  # Zoom can stay frozen after Mission Control. This wakes it up.
             back = None
         last = pixels
-        if picture.should_warn(time.monotonic()):
-            notify("The picture is black. Leave full screen and go back to Zoom's desktop.")
+        if picture.should_warn(now):
+            if not pixels:
+                notify(camera.advice())
+            elif camera.is_put_away():
+                notify("Zoom is minimized or hidden, so its picture is frozen. Open its window again.")
+            else:
+                picture.fine(now)  # Just a slide that nobody changes.
         if sound.should_warn(time.monotonic()):
             notify(f"No sound for {sound.limit} seconds. Check Zoom and OBS.")
         if sys.stdout.isatty():
