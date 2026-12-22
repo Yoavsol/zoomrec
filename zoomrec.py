@@ -342,8 +342,10 @@ class Parking:
         home = self.home or mac.Rect(60, 60, 1200, 750)
         self.window.move(home.x, home.y, home.width, home.height)
         self.window.move_siblings(self.display, home.x + 60, home.y + 60)
-        time.sleep(0.3)
-        if activate and not mac.window_info(self.window.number)[1]:  # On a desktop behind this one.
+        for _ in range(3 if activate else 0):
+            time.sleep(0.4)  # Switching desktops takes a moment, and can put another app in front.
+            if mac.window_info(self.window.number)[1] and self.window.is_front():
+                break
             self.window.bring_to_front()
 
     def forget(self):

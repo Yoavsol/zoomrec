@@ -74,6 +74,7 @@ try:
         AXUIElementSetMessagingTimeout=(c_int, c_void_p, ctypes.c_float),
         AXUIElementCopyAttributeValue=(c_int, c_void_p, c_void_p, POINTER(c_void_p)),
         AXUIElementSetAttributeValue=(c_int, c_void_p, c_void_p, c_void_p),
+        AXUIElementPerformAction=(c_int, c_void_p, c_void_p),
         AXValueCreate=(c_void_p, c_int, c_void_p),
         AXValueGetValue=(c_bool, c_void_p, c_int, c_void_p),
     )
@@ -308,6 +309,7 @@ class Window:
         return self.flag(self.app, "AXFrontmost")
 
     def bring_to_front(self):
+        ax.AXUIElementPerformAction(self.find(), text("AXRaise"))
         self.set("AXFrontmost", TRUE, self.app)
 
     def is_minimized(self):
