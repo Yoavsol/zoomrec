@@ -1,0 +1,299 @@
+"""The parts of macOS that zoomrec needs and Python doesn't offer.
+
+There are two: an invisible display, and moving another app's window onto it. zoomrec can record
+without them, so every failure here is a MacError, which it reports once and then carries on.
+
+If a macOS update breaks something, this is the file to look at. Only InvisibleDisplay uses a
+feature that Apple doesn't document (CGVirtualDisplay, which other virtual display apps use too).
+"""
+
+import contextlib
+import ctypes
+from ctypes import POINTER, byref, c_bool, c_char_p, c_double, c_int, c_long, c_uint32, c_void_p
+
+FRAMEWORKS = "/System/Library/Frameworks/{0}.framework/{0}"
+UTF8 = 0x08000100
+ONE_WINDOW = 8  # kCGWindowListOptionIncludingWindow
+POINT, SIZE = 1, 2  # The kinds of AXValue that we use.
+SELF_ONLY = 0  # kCGConfigureForAppOnly: macOS forgets the change when zoomrec ends.
+
+
+class MacError(Exception):
+    """macOS can't do it, or won't let us."""
+
+
+class Pair(ctypes.Structure):
+    """A CGPoint or a CGSize. Both are two doubles."""
+
+    _fields_ = [("a", c_double), ("b", c_double)]
+
+
+class Rect(ctypes.Structure):
+    _fields_ = [("x", c_double), ("y", c_double), ("width", c_double), ("height", c_double)]
+
+
+def load(path, **functions):
+    """Load a library, and declare the functions we use as name=(result, argument, ...)."""
+    library = ctypes.CDLL(path)
+    for name, (result, *arguments) in functions.items():
+        function = getattr(library, name)
+        function.restype, function.argtypes = result, arguments
+    return library
+
+
+try:
+    cf = load(
+        FRAMEWORKS.format("CoreFoundation"),
+        CFRelease=(None, c_void_p),
+        CFRetain=(c_void_p, c_void_p),
+        CFStringCreateWithCString=(c_void_p, c_void_p, c_char_p, c_uint32),
+        CFArrayGetCount=(c_long, c_void_p),
+        CFArrayGetValueAtIndex=(c_void_p, c_void_p, c_long),
+        CFDictionaryGetValue=(c_void_p, c_void_p, c_void_p),
+        CFNumberGetValue=(c_bool, c_void_p, c_int, c_void_p),
+        CFBooleanGetValue=(c_bool, c_void_p),
+        CFPreferencesGetAppBooleanValue=(c_bool, c_void_p, c_void_p, c_void_p),
+    )
+    cg = load(
+        FRAMEWORKS.format("CoreGraphics"),
+        CGWindowListCopyWindowInfo=(c_void_p, c_uint32, c_uint32),
+        CGRectMakeWithDictionaryRepresentation=(c_bool, c_void_p, POINTER(Rect)),
+        CGMainDisplayID=(c_uint32,),
+        CGDisplayBounds=(Rect, c_uint32),
+        CGBeginDisplayConfiguration=(c_int, POINTER(c_void_p)),
+        CGConfigureDisplayOrigin=(c_int, c_void_p, c_uint32, c_int, c_int),
+        CGCompleteDisplayConfiguration=(c_int, c_void_p, c_uint32),
+    )
+    ax = load(
+        FRAMEWORKS.format("ApplicationServices"),
+        AXIsProcessTrusted=(c_bool,),
+        AXUIElementCreateApplication=(c_void_p, c_int),
+        AXUIElementSetMessagingTimeout=(c_int, c_void_p, ctypes.c_float),
+        AXUIElementCopyAttributeValue=(c_int, c_void_p, c_void_p, POINTER(c_void_p)),
+        AXUIElementSetAttributeValue=(c_int, c_void_p, c_void_p, c_void_p),
+        AXValueCreate=(c_void_p, c_int, c_void_p),
+        AXValueGetValue=(c_bool, c_void_p, c_int, c_void_p),
+    )
+    objc = load(
+        "/usr/lib/libobjc.dylib",
+        objc_getClass=(c_void_p, c_char_p),
+        sel_registerName=(c_void_p, c_char_p),
+        dispatch_get_global_queue=(c_void_p, c_long, c_long),
+    )
+    TRUE, FALSE = (c_void_p.in_dll(cf, name) for name in ("kCFBooleanTrue", "kCFBooleanFalse"))
+    PROBLEM = None
+except (OSError, AttributeError, ValueError) as error:  # Not a Mac, or not one we know.
+    PROBLEM = error
+
+
+def text(string):
+    """Make a macOS string. We need only a few, so keep them all."""
+    if string not in text.made:
+        text.made[string] = cf.CFStringCreateWithCString(None, string.encode(), UTF8)
+    return text.made[string]
+
+
+text.made = {}
+
+
+def send(target, message, *values, types=(), result=c_void_p):
+    """Call an Objective-C method."""
+    call = ctypes.CFUNCTYPE(result, c_void_p, c_void_p, *types)(("objc_msgSend", objc))
+    return call(target, objc.sel_registerName(message.encode()), *values)
+
+
+def new(name):
+    kind = objc.objc_getClass(name.encode())
+    if not kind:
+        raise MacError(f"this macOS has no {name}")
+    return send(send(kind, "alloc"), "init")
+
+
+class InvisibleDisplay:
+    """A second display that nobody sees. A window on it always counts as visible.
+
+    It's gone when this object is closed, or when zoomrec ends for any reason. macOS then moves
+    its windows back to the real display.
+    """
+
+    WIDTH, HEIGHT = 1920, 1080
+
+    def __init__(self):
+        if PROBLEM:
+            raise MacError(str(PROBLEM))
+        # Without this setting, which is on unless changed, full screen covers every display.
+        if cf.CFPreferencesGetAppBooleanValue(text("spans-displays"), text("com.apple.spaces"), None):
+            raise MacError('"Displays have separate Spaces" is off in System Settings > Desktop & Dock')
+        about = new("CGVirtualDisplayDescriptor")
+        send(about, "setName:", text("zoomrec"), types=[c_void_p])
+        send(about, "setSizeInMillimeters:", Pair(530, 300), types=[Pair])
+        send(about, "setQueue:", objc.dispatch_get_global_queue(0, 0), types=[c_void_p])
+        for name, value in {
+            "VendorID": 0x7A72, "ProductID": 1, "SerialNum": 1,
+            "MaxPixelsWide": self.WIDTH * 2, "MaxPixelsHigh": self.HEIGHT * 2,
+        }.items():
+            send(about, f"set{name}:", value, types=[c_uint32])
+        self.display = send(
+            send(objc.objc_getClass(b"CGVirtualDisplay"), "alloc"), "initWithDescriptor:", about,
+            types=[c_void_p],
+        )
+        send(about, "release")
+        if not self.display:
+            raise MacError("macOS didn't create the invisible display")
+        mode = send(
+            send(objc.objc_getClass(b"CGVirtualDisplayMode"), "alloc"),
+            "initWithWidth:height:refreshRate:", self.WIDTH, self.HEIGHT, 60.0,
+            types=[c_uint32, c_uint32, c_double],
+        )
+        modes = send(objc.objc_getClass(b"NSArray"), "arrayWithObject:", mode, types=[c_void_p])
+        settings = new("CGVirtualDisplaySettings")
+        send(settings, "setHiDPI:", 1, types=[c_uint32])  # As sharp as the Mac's own screen.
+        send(settings, "setModes:", modes, types=[c_void_p])
+        works = send(self.display, "applySettings:", settings, types=[c_void_p], result=c_bool)
+        send(settings, "release")
+        self.id = send(self.display, "displayID", result=c_uint32)
+        if not works or not self.id:
+            self.close()
+            raise MacError("macOS didn't turn on the invisible display")
+
+    def tuck_away(self):
+        """Let it touch the real display only at a corner, so the mouse doesn't wander onto it."""
+        main = cg.CGDisplayBounds(cg.CGMainDisplayID())
+        change = c_void_p()
+        if cg.CGBeginDisplayConfiguration(byref(change)) == 0:
+            cg.CGConfigureDisplayOrigin(change, self.id, int(main.width), int(main.height))
+            cg.CGCompleteDisplayConfiguration(change, SELF_ONLY)
+
+    def bounds(self):
+        return cg.CGDisplayBounds(self.id)
+
+    def close(self):
+        if self.display:
+            send(self.display, "release")
+            self.display = None
+
+
+class Window:
+    """One window of another app. It works from any desktop, also if the window is on another one."""
+
+    def __init__(self, number):
+        if PROBLEM:
+            raise MacError(str(PROBLEM))
+        if not ax.AXIsProcessTrusted():
+            raise MacError(
+                "your terminal app is off in System Settings > Privacy & Security > Accessibility"
+            )
+        self.number = number
+        self.element = None
+        pid = self.info()[0]
+        self.app = ax.AXUIElementCreateApplication(pid)
+        ax.AXUIElementSetMessagingTimeout(self.app, 2)  # Don't hang if the app does.
+
+    def info(self):
+        """Return the window's process, whether it's on a desktop that shows now, and its frame."""
+        found = cg.CGWindowListCopyWindowInfo(ONE_WINDOW, self.number)
+        try:
+            if not found or not cf.CFArrayGetCount(found):
+                raise MacError("the window is gone")
+            window = cf.CFArrayGetValueAtIndex(found, 0)
+            pid, frame = c_int(), Rect()
+            cf.CFNumberGetValue(cf.CFDictionaryGetValue(window, text("kCGWindowOwnerPID")), 9, byref(pid))
+            cg.CGRectMakeWithDictionaryRepresentation(
+                cf.CFDictionaryGetValue(window, text("kCGWindowBounds")), byref(frame)
+            )
+            on = cf.CFDictionaryGetValue(window, text("kCGWindowIsOnscreen"))
+            return pid.value, bool(on) and cf.CFBooleanGetValue(on), frame
+        finally:
+            if found:
+                cf.CFRelease(found)
+
+    def is_on_screen(self):
+        return self.info()[1]
+
+    def get(self, element, name):
+        """Read an attribute. The caller owns the result."""
+        value = c_void_p()
+        return value.value if ax.AXUIElementCopyAttributeValue(element, text(name), byref(value)) == 0 else None
+
+    def flag(self, element, name):
+        value = self.get(element, name)
+        if not value:
+            return False
+        answer = cf.CFBooleanGetValue(value)
+        cf.CFRelease(value)
+        return answer
+
+    def frame(self, element):
+        frame = []
+        for name, kind in (("AXPosition", POINT), ("AXSize", SIZE)):
+            pair, value = Pair(), self.get(element, name)
+            if not value:
+                return None
+            ax.AXValueGetValue(value, kind, byref(pair))
+            cf.CFRelease(value)
+            frame += [pair.a, pair.b]
+        return frame
+
+    def find(self):
+        """Find the window in the app, and remember it: the app doesn't always list hidden ones."""
+        if self.element:
+            return self.element
+        shape = self.info()[2]
+        candidates = [self.get(self.app, name) for name in ("AXMainWindow", "AXFocusedWindow")]
+        windows = self.get(self.app, "AXWindows")
+        if windows:
+            for index in range(cf.CFArrayGetCount(windows)):
+                candidates.append(cf.CFRetain(cf.CFArrayGetValueAtIndex(windows, index)))
+            cf.CFRelease(windows)
+        for element in filter(None, candidates):
+            if not self.element and self.frame(element) == [shape.x, shape.y, shape.width, shape.height]:
+                self.element = element
+            else:
+                cf.CFRelease(element)
+        if not self.element:
+            raise MacError("couldn't reach the window")
+        return self.element
+
+    def is_front(self):
+        return self.flag(self.app, "AXFrontmost")
+
+    def is_hidden(self):
+        return self.flag(self.app, "AXHidden")
+
+    def is_minimized(self):
+        return self.flag(self.find(), "AXMinimized")
+
+    def is_full_screen(self):
+        return self.flag(self.find(), "AXFullScreen")
+
+    def set(self, name, value):
+        if ax.AXUIElementSetAttributeValue(self.find(), text(name), value) != 0:
+            raise MacError(f"couldn't change the window's {name[2:].lower()}")
+
+    def leave_full_screen(self):
+        self.set("AXFullScreen", FALSE)
+
+    def restore(self):
+        """The opposite of minimize."""
+        self.set("AXMinimized", FALSE)
+
+    def move(self, x, y, width, height):
+        # Position first, so that the size isn't limited by the old display. Then again, because
+        # the new size can push the window from its place.
+        for name, kind, pair in (
+            ("AXPosition", POINT, Pair(x, y)),
+            ("AXSize", SIZE, Pair(width, height)),
+            ("AXPosition", POINT, Pair(x, y)),
+        ):
+            value = ax.AXValueCreate(kind, byref(pair))
+            try:
+                self.set(name, value)
+            finally:
+                cf.CFRelease(value)
+
+    def close(self):
+        for thing in (self.element, self.app):
+            if thing:
+                with contextlib.suppress(OSError):
+                    cf.CFRelease(thing)
+        self.element = self.app = None
