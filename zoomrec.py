@@ -1,7 +1,7 @@
 """Record a Zoom meeting with OBS for a set number of minutes.
 
-OBS does the recording. This script is a remote control: it starts OBS,
-checks that recording really began, warns if the sound or picture is lost, and stops.
+OBS does the recording. This script is a remote control: it starts OBS, points it at Zoom's
+meeting window, checks that recording really began, warns if the sound or picture is lost, and stops.
 """
 
 import argparse
@@ -30,7 +30,7 @@ OBS_CONFIG = Path.home() / (
 QUIET = 0.001  # Peak level below this (-60 dB) counts as silence. 1.0 is the loudest.
 NO_PICTURE_LIMIT = 15  # Seconds without a picture before a warning.
 FROZEN_LIMIT = 3  # Seconds that Zoom gets to move again after Mission Control.
-FOLLOW_EVERY = 10  # Seconds between checks that Zoom's meeting is still in the same window.
+FOLLOW_EVERY = 10  # Seconds between looks for the meeting's window, if the picture stands still.
 MEETING_WINDOWS = (  # The start of each name. OBS names a window "[app] title".
     "[Zoom] Zoom Meeting",
     "[Zoom] Zoom Webinar",
@@ -258,8 +258,12 @@ class Camera:
         if not self.follows:
             return
         names = self.window_names()
+        if not names:  # macOS didn't answer.
+            return
+        if find_meeting({self.window: names.get(self.window, "")}, self.names):
+            return  # Stay, even if another window matches too.
         window = find_meeting(names, self.names)
-        if window == self.window or not names:  # No names at all means that macOS didn't answer.
+        if window == self.window:
             return
         self.window = window
         self.restart()
@@ -435,9 +439,6 @@ def watch(client, camera, sound, seconds, stop):
     while not stop.is_set() and (elapsed := time.monotonic() - start) < seconds:
         if not client.get_record_status().output_active:
             return False
-        if time.monotonic() - followed >= FOLLOW_EVERY:
-            camera.follow()
-            followed = time.monotonic()
         pixels = camera.still.look()
         now = time.monotonic()
         if pixels and pixels != last:
@@ -447,6 +448,12 @@ def watch(client, camera, sound, seconds, stop):
             camera.restart()  # Zoom can stay frozen after Mission Control. This wakes it up.
             back = None
         last = pixels
+        # A moving picture means that this is still the right window.
+        quiet_since = max(followed, picture.last_fine) if camera.window else followed
+        if now - quiet_since >= FOLLOW_EVERY:
+            with contextlib.suppress(OBSSDKRequestError):  # Try again later.
+                camera.follow()
+            followed = now
         if picture.should_warn(now):
             if not pixels:
                 notify(camera.advice())

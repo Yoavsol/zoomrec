@@ -148,6 +148,10 @@ def test_follows_the_meeting_to_a_new_window():
     camera.follow()  # Nothing changed, so don't restart the capture: that drops some sound.
     assert len(sent(client)) == before
 
+    windows[5] = "[Zoom] Zoom Meeting"  # A second match. Don't jump between the two.
+    camera.follow()
+    assert len(sent(client)) == before
+
     windows.clear()  # macOS didn't answer.
     camera.follow()
     assert len(sent(client)) == before
@@ -212,12 +216,12 @@ def test_the_held_picture_is_never_an_empty_one(monkeypatch, tmp_path):
     assert (tmp_path / "still.jpg").read_text() == "meeting"
 
 
-def run_watch(monkeypatch, seconds, put_away=False):
+def run_watch(monkeypatch, seconds, put_away=False, window=7):
     """Watch a recording that shows one letter per second, where "-" is no picture."""
     now, warnings = [0], []
     monkeypatch.setattr(zoomrec.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(zoomrec, "notify", warnings.append)
-    camera = Mock()
+    camera = Mock(window=window)
     camera.still.look.side_effect = lambda: None if seconds[now[0]] == "-" else seconds[now[0]]
     camera.is_put_away.return_value = put_away
     camera.advice.return_value = "No picture"
@@ -258,6 +262,15 @@ def test_warns_only_when_the_picture_is_really_lost(monkeypatch, seconds, put_aw
 def test_wakes_zoom_only_if_it_froze(monkeypatch, seconds, restarts):
     camera, _ = run_watch(monkeypatch, seconds)
     assert camera.restart.call_count == restarts
+
+
+@pytest.mark.parametrize(
+    "seconds, window, looks",
+    [("ABCD" * 10, 7, 0), ("A" * 40, 7, 2), ("ABCD" * 10, None, 3)],  # Moving, still, no meeting yet.
+)
+def test_looks_for_a_new_window_only_when_needed(monkeypatch, seconds, window, looks):
+    camera, _ = run_watch(monkeypatch, seconds, window=window)
+    assert camera.follow.call_count == looks
 
 
 @pytest.mark.parametrize("put_away, message", [(True, "minimized or hidden"), (None, "Accessibility")])
