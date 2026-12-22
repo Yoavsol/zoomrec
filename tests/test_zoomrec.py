@@ -205,9 +205,15 @@ def test_the_held_picture_sits_right_under_zoom(bounds, width):
     assert not camera.still.folder.exists()
 
 
-def test_mission_control_shows_the_last_whole_picture(tmp_path):
-    still = zoomrec.Still(Mock(), "Zoom")
-    still.on, still.folder, still.layer, still.index = True, tmp_path, ("Scene", 5), 3
+@pytest.fixture
+def still(monkeypatch, tmp_path):
+    still = zoomrec.Still(Mock(), "Zoom", {})
+    still.on, still.folder, still.layer, still.index, still.place = True, tmp_path, ("Scene", 5), 3, {"positionX": 7}
+    monkeypatch.setattr(mac, "window_info", lambda number: (ZOOM, False, FakeWindow.HOME))
+    return still
+
+
+def test_mission_control_shows_the_last_whole_picture(still, tmp_path):
 
     def save(request, data):
         Path(data["imageFilePath"]).write_text(picture)
@@ -215,23 +221,51 @@ def test_mission_control_shows_the_last_whole_picture(tmp_path):
     still.client.send.side_effect = save
     for picture, rows in [("whole", 36), ("shrunken", 32), ("nearly gone", 3), ("empty", 0)]:
         still.client.get_source_screenshot.return_value = screenshot(rows)
-        assert bool(still.look()) is (rows == 36)
+        assert bool(still.look(7)) is (rows == 36)
     assert (tmp_path / "still.jpg").read_text() == "whole"
     still.client.set_scene_item_index.assert_called_once_with("Scene", 5, 4)  # Over the live one.
 
     picture = "whole again"
     still.client.get_source_screenshot.return_value = screenshot(36)
-    still.look()
+    still.look(7)
     still.client.set_scene_item_index.assert_called_with("Scene", 5, 3)
 
 
+def test_a_longer_mission_control_is_live(still, monkeypatch):
+    obs = still.client
+    obs.create_input.return_value.scene_item_id = 9
+    obs.get_source_screenshot.return_value = screenshot(3)
+    monkeypatch.setattr(mac, "main_display", lambda: (mac.Rect(0, 0, 1470, 956), 2.0))
+    frame = mac.Rect(900, 400, 500, 300)
+    monkeypatch.setattr(mac, "window_info", lambda number: (ZOOM, True, frame))
+    still.look(7)
+    frame = mac.Rect(700, 380, 740, 420)
+    still.look(7)
+    obs.create_input.assert_not_called()  # The window is still moving to its place.
+    still.look(7)
+    obs.set_input_mute.assert_called_once_with(zoomrec.LIVE, True)
+    crop = obs.set_scene_item_transform.call_args.args[2]
+    assert crop == {"positionX": 7, "cropLeft": 1400, "cropTop": 760, "cropRight": 60, "cropBottom": 312}
+    obs.set_scene_item_enabled.assert_called_once_with("Scene", 9, True)
+
+    obs.get_source_screenshot.return_value = screenshot(36)  # You closed Mission Control.
+    still.look(7)
+    obs.remove_input.assert_called_once_with(zoomrec.LIVE)
+
+
 def run_watch(monkeypatch, seconds, hidden=False, window=7):
-    """Watch a recording that shows one letter per second, where "-" is no picture."""
+    """Watch a recording that shows one letter per second. "-" is no picture, "+" is Mission Control, live."""
     now, warnings = [0], []
     monkeypatch.setattr(zoomrec.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(zoomrec, "notify", warnings.append)
     camera = Mock(window=window)
-    camera.still.look.side_effect = lambda: None if seconds[now[0]] == "-" else seconds[now[0]]
+
+    def look(window):
+        letter = seconds[now[0]]
+        camera.still.live = letter == "+"
+        return None if letter in "-+" else letter
+
+    camera.still.look.side_effect = look
     camera.is_out_of_sight.return_value = hidden
     camera.advice.return_value = "No picture"
     stop = Mock()
@@ -250,7 +284,8 @@ def run_watch(monkeypatch, seconds, hidden=False, window=7):
         ("A" * 60, True, ["Zoom's window is hidden"]),  # Once, not every 15 seconds.
         ("ABCD" * 15, True, ["Zoom's window is hidden"]),  # Moving now and then doesn't mean it's fine.
         ("AB" + "-" * 58, False, ["No picture"]),
-        ("AB" + "-" * 10 + "CD" * 24, False, []),  # A long look at Mission Control.
+        ("AB" + "-" * 10 + "CD" * 24, False, []),
+        ("AB" + "-" + "+" * 57, False, []),  # A long look at Mission Control.
     ],
 )
 def test_warns_only_when_the_picture_is_really_lost(monkeypatch, seconds, hidden, expected):
@@ -288,9 +323,9 @@ class FakeWindow:
     HOME = mac.Rect(0, 33, 1470, 848)
 
     def __init__(self, number=7):
-        self.number, self.frame = number, self.HOME
+        self.number, self.frame, self.app = number, self.HOME, "Zoom"
         self.seen = self.front = True
-        self.clicked = self.minimized = self.full_screen = False
+        self.clicked = self.minimized = self.full_screen = self.minimal_view = self.hidden = False
         self.activated = 0
         self.focused = []  # The apps that zoomrec gave the keyboard to.
         self.found = False
@@ -311,9 +346,16 @@ class FakeWindow:
     def leave_full_screen(self):
         self.full_screen = False
 
-    def set(self, name, value):
-        assert name == "AXMinimized"
-        self.minimized = False
+    def leave_minimal_view(self):
+        was, self.minimal_view = self.minimal_view, False
+        return was
+
+    def set(self, name, value, element=None):
+        if name == "AXHidden":
+            assert element == self.app
+            self.hidden = False
+        else:
+            self.minimized = False
 
     def move(self, *frame):
         self.frame, self.seen = mac.Rect(*frame), True
@@ -410,11 +452,13 @@ def test_zoom_stays_when_other_windows_only_cover_it(parking, zoom):
     assert zoom.frame is zoom.HOME
 
 
-def test_a_minimized_zoom_is_parked_and_can_be_clicked_again(parking, zoom):
-    zoom.minimized, zoom.seen = True, False  # Zoom is still the front app.
+@pytest.mark.parametrize("way", ["minimal_view", "minimized", "hidden"])  # Yellow button, Dock, Cmd+H.
+def test_zoom_is_parked_when_you_put_it_away_and_can_be_clicked_again(parking, zoom, way):
+    setattr(zoom, way, True)
+    zoom.seen = False  # Zoom is still the front app.
     parking.tick(7)
     parking.tick(7)
-    assert not zoom.minimized and zoom.focused == [FINDER] and zoom.frame.x == 1470
+    assert not getattr(zoom, way) and zoom.focused == [FINDER] and zoom.frame.x == 1470
     zoom.front = zoom.clicked = True
     parking.tick(7)
     assert zoom.frame.x == 0

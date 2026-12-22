@@ -47,6 +47,7 @@ try:
         FRAMEWORKS.format("CoreFoundation"),
         CFRelease=(None, c_void_p),
         CFRetain=(c_void_p, c_void_p),
+        CFEqual=(c_bool, c_void_p, c_void_p),
         CFStringCreateWithCString=(c_void_p, c_void_p, c_char_p, c_uint32),
         CFArrayCreate=(c_void_p, c_void_p, POINTER(c_void_p), c_long, c_void_p),
         CFArrayGetCount=(c_long, c_void_p),
@@ -63,6 +64,8 @@ try:
         CGRectMakeWithDictionaryRepresentation=(c_bool, c_void_p, POINTER(Rect)),
         CGMainDisplayID=(c_uint32,),
         CGDisplayBounds=(Rect, c_uint32),
+        CGDisplayCopyDisplayMode=(c_void_p, c_uint32),
+        CGDisplayModeGetPixelWidth=(c_long, c_void_p),
         CGBeginDisplayConfiguration=(c_int, POINTER(c_void_p)),
         CGConfigureDisplayOrigin=(c_int, c_void_p, c_uint32, c_int, c_int),
         CGCompleteDisplayConfiguration=(c_int, c_void_p, c_uint32),
@@ -201,7 +204,7 @@ class InvisibleDisplay:
 
     def tuck_away(self):
         """Let it touch the real display only at a corner, so the mouse doesn't wander onto it."""
-        main = cg.CGDisplayBounds(cg.CGMainDisplayID())
+        main, _ = main_display()
         change = c_void_p()
         if cg.CGBeginDisplayConfiguration(byref(change)) == 0:
             cg.CGConfigureDisplayOrigin(change, self.id, int(main.width), int(main.height))
@@ -229,6 +232,15 @@ def front_app():
     ax.GetFrontProcess(process)
     ax.GetProcessPID(process, byref(pid))
     return pid.value
+
+
+def main_display():
+    """Return its frame, and how many pixels there are to a point."""
+    screen = cg.CGMainDisplayID()
+    frame, mode = cg.CGDisplayBounds(screen), cg.CGDisplayCopyDisplayMode(screen)
+    pixels = cg.CGDisplayModeGetPixelWidth(mode)
+    cf.CFRelease(mode)
+    return frame, pixels / frame.width
 
 
 def finder():
@@ -279,15 +291,20 @@ class Window:
         ax._AXUIElementGetWindow(element, byref(number))
         return number.value
 
+    def items(self, element, name):
+        """Read a list. The caller owns the items."""
+        found = self.get(element, name)
+        if not found:
+            return []
+        count = cf.CFArrayGetCount(found)
+        items = [cf.CFRetain(cf.CFArrayGetValueAtIndex(found, index)) for index in range(count)]
+        cf.CFRelease(found)
+        return items
+
     def siblings(self):
         """Return the app's windows that it lists now. The caller owns them."""
         found = [self.get(self.app, name) for name in ("AXMainWindow", "AXFocusedWindow")]
-        windows = self.get(self.app, "AXWindows")
-        if windows:
-            for index in range(cf.CFArrayGetCount(windows)):
-                found.append(cf.CFRetain(cf.CFArrayGetValueAtIndex(windows, index)))
-            cf.CFRelease(windows)
-        return [element for element in found if element]
+        return [element for element in found if element] + self.items(self.app, "AXWindows")
 
     def find(self):
         """Find the window in the app, and remember it.
@@ -319,6 +336,41 @@ class Window:
     def set(self, name, value, element=None):
         if ax.AXUIElementSetAttributeValue(element or self.find(), text(name), value) != 0:
             raise MacError(f"couldn't change the window's {name[2:].lower()}")
+
+    def press_menu(self, element, wanted):
+        """Choose a menu item by its internal name, which is the same in every language."""
+        for item in self.items(element, "AXChildren"):
+            name = self.get(item, "AXIdentifier")
+            if name and cf.CFEqual(name, text(wanted)):
+                ax.AXUIElementPerformAction(item, text("AXPress"))
+            else:
+                self.press_menu(item, wanted)
+            for thing in filter(None, (name, item)):
+                cf.CFRelease(thing)
+
+    def leave_minimal_view(self, wait=2):
+        """Zoom's yellow button hides the meeting, and shows a small box instead. Undo that.
+
+        Only then macOS says that the window we got hold of is gone (-25202), though it exists.
+        """
+        if not self.element or ax.AXUIElementCopyAttributeValue(
+            self.element, text("AXMinimized"), byref(c_void_p())
+        ) != -25202:
+            return False
+        cf.CFRelease(self.element)
+        self.element = None
+        bar = self.get(self.app, "AXMenuBar")
+        if bar:
+            self.press_menu(bar, "onSwitchMinimalVideo:")
+            cf.CFRelease(bar)
+        deadline = time.monotonic() + wait
+        while not self.element:
+            with contextlib.suppress(MacError):
+                self.find()
+            if time.monotonic() > deadline:
+                raise MacError("couldn't leave Zoom's minimal view")
+            time.sleep(0.05)
+        return True
 
     def leave_full_screen(self, wait=2):
         self.set("AXFullScreen", FALSE)

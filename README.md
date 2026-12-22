@@ -31,12 +31,12 @@ Press **Ctrl+E** to stop early. The recording is still saved.
 
 ## Known limitations
 
-- **Hiding Zoom** with `Cmd+H` freezes the picture, because Zoom stops drawing. The sound continues,
-  and `zoomrec` warns you after 15 seconds. Minimizing it is fine.
-- **Zoom's minimal view** isn't recorded. The recording holds the last picture until you leave it.
-- **Mission Control** while Zoom is on your screen: the recording holds the last picture until you
-  close it. You may see the picture shrink for a moment first. The sound continues. If Zoom stays frozen afterwards, `zoomrec` restarts the capture,
-  which can drop about half a second of sound.
+- **Short pauses:** when you open or close Mission Control over Zoom, or put Zoom away, the
+  recording holds the last picture for about a second. You may see it shrink for a moment. The
+  sound continues. If Zoom stays frozen after Mission Control, `zoomrec` restarts the capture, which
+  can drop about half a second of sound.
+- **Zoom's minimal view** (the small box) can't be recorded. If you open it while recording,
+  `zoomrec` closes it and puts Zoom away. If it's open before you start, leave it first.
 - **Without the Accessibility permission,** the picture can freeze while you can't see Zoom. See
   [Setup](#allow-zoomrec-to-move-zooms-window).
 - **Lost connection:** if OBS closes during a recording, `zoomrec` tells you, but doesn't reconnect.
@@ -60,6 +60,8 @@ Two things keep the picture alive while you do something else:
 2. **Zoom's window never goes out of sight.** Zoom often stops drawing when its window isn't on a
    desktop that shows. So when you leave it, `zoomrec` moves the window to an invisible display, and
    when you click Zoom in the Dock, it brings the window back.
+
+While Mission Control is open, Zoom's window is small. So `zoomrec` films it there and enlarges it.
 
 When it's done, it puts everything back.
 
@@ -117,10 +119,14 @@ you changed it.
 ### Using your Mac while it records
 
 - **You can** use any app in full screen, including Zoom, switch desktops, open Mission Control,
-  cover Zoom with other windows, make its window small or minimize it.
-- **Don't** hide Zoom with `Cmd+H`, or use its minimal view. The picture stops until you open it again.
+  cover Zoom with other windows or make its window small.
+- **To make Zoom disappear,** press its yellow button or `Cmd+H`. The recording goes on. Only Zoom's
+  home window stays, if it was open.
 
-**Where did Zoom go?** When you leave Zoom's desktop or minimize it, its window waits on the invisible
+**Muting your Mac** doesn't mute the recording. But Zoom turns your Mac's sound back on when someone
+talks. To keep it silent, turn the volume all the way down instead.
+
+**Where did Zoom go?** When you leave Zoom's desktop or put Zoom away, its window waits on the invisible
 display. Click Zoom in the Dock or use `Cmd+Tab` to bring it back. When the recording ends, it comes
 back by itself. If Zoom comes to the front without you, for example to show a reminder, its window stays
 there and you keep typing in your own app.

@@ -39,7 +39,7 @@ MEETING_WINDOWS = (  # The start of each name. OBS names a window "[app] title".
     "[zoom.us] Zoom Webinar",
 )
 WINDOW, APPLICATION = 1, 2  # OBS's numbers for Window Capture and Application Capture.
-STILL = "zoomrec still"  # The name of our temporary OBS source.
+STILL, LIVE = "zoomrec still", "zoomrec live"  # The names of our temporary OBS sources.
 STOP_KEY = b"\x05"  # Ctrl+E, for "end". Ctrl plus a letter is that letter's number: E is 5.
 CONNECTION_ERRORS = (OSError, ValueError, WebSocketException, OBSSDKError)
 
@@ -180,10 +180,10 @@ class Camera:
         self.source = source
         self.names = names
         self.window = None  # The ID of the window being recorded, or None for all of Zoom.
-        self.still = Still(client, source)
         self.parking = Parking()
         settings = client.get_input_settings(source).input_settings
         self.app_id = settings.get("application")
+        self.still = Still(client, source, settings)
         self.cursor = settings.get("show_cursor", True)
         # Leave a source alone if it was set up to record something else.
         self.follows = bool(self.app_id) and settings.get("type") in (WINDOW, APPLICATION)
@@ -316,7 +316,9 @@ class Parking:
             if seen:
                 self.window.find()  # Get hold of it now. Once it's hidden, macOS may not show it to us.
             self.unseen = 0 if seen else self.unseen + 1
-            if self.display.holds(frame) and not self.window.is_minimized():
+            if not seen and self.window.leave_minimal_view():
+                self.park(front)
+            elif self.display.holds(frame) and not self.window.is_minimized():
                 if not self.home or front and mac.just_clicked():  # No home: macOS put it there.
                     self.bring_back(activate=front)
                 elif front:  # Zoom did that by itself, for example to show a reminder.
@@ -351,6 +353,7 @@ class Parking:
         )
         if self.window.is_minimized():
             self.window.set("AXMinimized", mac.FALSE)
+        self.window.set("AXHidden", mac.FALSE, self.window.app)  # You pressed Cmd+H.
         if front:  # Otherwise what you type goes to a window that you can't see.
             mac.focus(mac.finder())
         elif full_screen:
@@ -388,14 +391,17 @@ class Still:
     """The last good picture, in a layer under the live one.
 
     While Mission Control is open, Zoom's picture shrinks or disappears. Then this layer goes on
-    top, so the recording holds the last picture for those seconds.
+    top, so the recording holds the last picture. After a second, film() makes it live again.
     """
 
-    def __init__(self, client, source):
+    def __init__(self, client, source, settings):
         self.client = client
         self.source = source
+        self.settings = settings
         self.folder = None
         self.on = self.on_top = False
+        self.live = None  # The layer that films Mission Control.
+        self.spot = None  # Where the window was at the last look.
 
     def add(self):
         """Put the layer in OBS's current scene, right under the source and in the same place."""
@@ -424,10 +430,10 @@ class Still:
         layer = self.client.create_input(scene, STILL, "image_source", settings, True).scene_item_id
         self.client.set_scene_item_transform(scene, layer, place)
         self.client.set_scene_item_index(scene, layer, item["sceneItemIndex"])
-        self.layer, self.index = (scene, layer), item["sceneItemIndex"]
+        self.layer, self.index, self.place = (scene, layer), item["sceneItemIndex"], place
         self.on, self.on_top = True, False
 
-    def look(self):
+    def look(self, window):
         """Like look(), but also keep the picture if it's good. OBS reloads the file by itself."""
         if not self.on:
             return look(self.client, self.source)
@@ -444,10 +450,37 @@ class Still:
             self.on_top = not pixels
             with contextlib.suppress(OBSSDKRequestError):  # Someone removed the layer.
                 self.client.set_scene_item_index(*self.layer, self.index + self.on_top)
+        with contextlib.suppress(OBSSDKRequestError, mac.MacError):  # Then hold the last picture.
+            self.film(window)
         return pixels
 
+    def film(self, window):
+        """Mission Control shows the live window, only smaller. So film the desktop, and zoom in on it."""
+        _, seen, frame = mac.window_info(window)
+        spot = (frame.x, frame.y, frame.width, frame.height)
+        before, self.spot = self.spot, spot
+        if not self.on_top or not seen or spot != before:
+            if self.live:
+                self.live = None
+                self.client.remove_input(LIVE)
+        elif not self.live:
+            settings = {**self.settings, "type": APPLICATION}
+            scene, (screen, scale) = self.layer[0], mac.main_display()
+            self.live = self.client.create_input(scene, LIVE, "screen_capture", settings, False).scene_item_id
+            self.client.set_input_mute(LIVE, True)  # The other source records the sound.
+            self.client.set_scene_item_transform(scene, self.live, {
+                **self.place,
+                "cropLeft": round(frame.x * scale),
+                "cropTop": round(frame.y * scale),
+                "cropRight": round((screen.width - frame.x - frame.width) * scale),
+                "cropBottom": round((screen.height - frame.y - frame.height) * scale),
+            })
+            self.client.set_scene_item_enabled(scene, self.live, True)
+
     def remove(self):
-        self.on = False
+        self.on, self.live = False, None
+        with contextlib.suppress(OBSSDKRequestError):
+            self.client.remove_input(LIVE)
         with contextlib.suppress(OBSSDKRequestError):  # It isn't there.
             self.client.remove_input(STILL)
             time.sleep(0.5)  # OBS needs a moment before the name is free again.
@@ -535,9 +568,9 @@ def watch(client, camera, sound, seconds, stop):
         if not client.get_record_status().output_active:
             return False
         camera.parking.tick(camera.window)
-        pixels = camera.still.look()
+        pixels = camera.still.look(camera.window)
         now = time.monotonic()
-        if pixels:
+        if pixels or camera.still.live:
             picture.fine(now)
         if not camera.is_out_of_sight():
             sight.fine(now)
@@ -562,7 +595,7 @@ def watch(client, camera, sound, seconds, stop):
             notify(f"No sound for {sound.limit} seconds. Check Zoom and OBS.")
         if sys.stdout.isatty():
             print(f"\rRecording {clock(elapsed)} of {clock(seconds)}", end="", flush=True)
-        stop.wait(0.5)
+        stop.wait(0.1 if camera.still.live else 0.5)  # Notice quickly that Mission Control closes.
     return True
 
 
