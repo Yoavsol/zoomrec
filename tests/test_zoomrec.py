@@ -239,7 +239,8 @@ def run_watch(monkeypatch, seconds, hidden=False, window=7):
     "seconds, hidden, expected",
     [
         ("A" * 60, False, []),  # A slide that nobody changes.
-        ("A" * 60, True, ["Zoom's picture is frozen"]),  # Once, not every 15 seconds.
+        ("A" * 60, True, ["Zoom's window is hidden"]),  # Once, not every 15 seconds.
+        ("ABCD" * 15, True, ["Zoom's window is hidden"]),  # Moving now and then doesn't mean it's fine.
         ("AB" + "-" * 58, False, ["No picture"]),
         ("AB" + "-" * 10 + "CD" * 24, False, []),  # A long look at Mission Control.
     ],
@@ -266,7 +267,7 @@ def test_wakes_zoom_only_if_it_froze(monkeypatch, seconds, restarts):
 
 @pytest.mark.parametrize(
     "seconds, window, looks",
-    [("ABCD" * 10, 7, 0), ("A" * 40, 7, 2), ("ABCD" * 10, None, 3)],  # Moving, still, no meeting yet.
+    [("ABCD" * 10, 7, 0), ("A" * 40, 7, 3), ("ABCD" * 10, None, 3)],  # Moving, still, no meeting yet.
 )
 def test_looks_for_a_new_window_only_when_needed(monkeypatch, seconds, window, looks):
     camera, _ = run_watch(monkeypatch, seconds, window=window)
@@ -282,7 +283,18 @@ class FakeWindow:
         self.number, self.frame = number, self.HOME
         self.seen = self.front = True
         self.minimized = self.full_screen = False
-        self.activated = 0
+        self.activated = self.shown = 0
+        self.found = False
+        self.home_is_main = False
+
+    def find(self):
+        if not self.found and self.home_is_main and not self.seen:
+            raise mac.MacError("couldn't reach the window")
+        self.found = True
+
+    def show_app(self):
+        self.shown += 1
+        self.seen = True
 
     def is_front(self):
         return self.front
@@ -291,6 +303,7 @@ class FakeWindow:
         return self.minimized
 
     def is_full_screen(self):
+        self.find()
         return self.full_screen
 
     def leave_full_screen(self):
@@ -346,6 +359,23 @@ def test_zoom_is_parked_when_you_leave_it_and_comes_back_when_you_click_it(parki
     zoom.front = True  # You clicked it in the Dock.
     parking.tick(7)
     assert zoom.frame.x == 0
+
+
+def test_zoom_is_parked_even_if_its_home_window_is_the_main_one(parking, zoom):
+    zoom.home_is_main = True  # The handle was taken while the meeting was visible.
+    zoom.front = zoom.seen = False
+    parking.tick(7)
+    parking.tick(7)
+    assert zoom.frame.x == 1470
+
+
+@pytest.mark.parametrize("home_is_main, shown", [(True, 1), (False, 0)])
+def test_starting_from_a_full_screen_terminal(parking, zoom, home_is_main, shown):
+    zoom.home_is_main, zoom.seen, zoom.front, zoom.found = home_is_main, False, False, False
+    parking.forget()
+    parking.reach(7)
+    assert zoom.found
+    assert (zoom.shown, zoom.focus.give_back.call_count) == (shown, shown)
 
 
 def test_zoom_stays_when_other_windows_only_cover_it(parking, zoom):

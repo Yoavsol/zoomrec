@@ -292,7 +292,11 @@ class Window:
         return [element for element in found if element]
 
     def find(self):
-        """Find the window in the app, and remember it: the app doesn't always list hidden ones."""
+        """Find the window in the app, and remember it.
+
+        While Zoom is on another desktop, macOS shows us only its main window, and that can be
+        Zoom's home window instead of the meeting. So call this while the window can be seen.
+        """
         if self.element:
             return self.element
         shape = window_info(self.number)[2]
@@ -308,9 +312,12 @@ class Window:
     def is_front(self):
         return self.flag(self.app, "AXFrontmost")
 
+    def show_app(self):
+        self.set("AXFrontmost", TRUE, self.app)
+
     def bring_to_front(self):
         ax.AXUIElementPerformAction(self.find(), text("AXRaise"))
-        self.set("AXFrontmost", TRUE, self.app)
+        self.show_app()
 
     def is_minimized(self):
         return self.flag(self.find(), "AXMinimized")

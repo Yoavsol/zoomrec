@@ -224,10 +224,10 @@ class Camera:
                 "a full-screen app, and it does freeze while Zoom is minimized."
             )
         self.restart()
-        self.parking.tick(self.window)
+        self.parking.reach(self.window)
 
     def is_out_of_sight(self):
-        """Is the meeting's window on no desktop that shows now? Then Zoom may stop drawing it."""
+        """Is the meeting's window on no desktop that shows now? Then Zoom often stops drawing it."""
         try:
             return bool(self.window) and not mac.window_info(self.window)[1]
         except mac.MacError:
@@ -311,12 +311,29 @@ class Parking:
             _, seen, frame = mac.window_info(number)
             front = self.window.is_front()
             clicked, self.was_front = front and not self.was_front, front
+            if seen:
+                self.window.find()  # Get hold of it now. Once it's hidden, macOS may not show it to us.
             self.unseen = 0 if seen else self.unseen + 1
             if self.display.holds(frame) and not self.window.is_minimized():
                 if clicked:
                     self.bring_back()
             elif self.unseen >= 2:  # Not only passing by, as when you swipe between desktops.
                 self.park(front)
+
+    def reach(self, number):
+        """Before recording: get hold of the window, even if that means showing Zoom for a moment."""
+        self.tick(number)
+        if not self.window:
+            return
+        with contextlib.suppress(mac.MacError):
+            self.window.find()
+            return
+        user = mac.Focus()
+        with contextlib.suppress(mac.MacError):
+            self.window.show_app()
+            time.sleep(1)  # Switching desktops.
+            self.window.find()
+        user.give_back()
 
     def park(self, front):
         user = None
@@ -502,6 +519,8 @@ def watch(client, camera, sound, seconds, stop):
     """Wait until time is up or stop is set. Return False if OBS stopped by itself."""
     start = followed = time.monotonic()
     picture = Alarm(NO_PICTURE_LIMIT, start)
+    sight = Alarm(NO_PICTURE_LIMIT, start)
+    moved = start  # When the picture last changed.
     last = b""  # The previous look. None means that there was no picture.
     back = None  # When the picture came back, until it moves.
     while not stop.is_set() and (elapsed := time.monotonic() - start) < seconds:
@@ -510,26 +529,27 @@ def watch(client, camera, sound, seconds, stop):
         camera.parking.tick(camera.window)
         pixels = camera.still.look()
         now = time.monotonic()
-        if pixels and pixels != last:
+        if pixels:
             picture.fine(now)
+        if not camera.is_out_of_sight():
+            sight.fine(now)
+        if pixels and pixels != last:
+            moved = now
             back = now if last is None else None
         elif pixels and back and now - back >= FROZEN_LIMIT:
             camera.restart()  # Zoom can stay frozen after Mission Control. This wakes it up.
             back = None
         last = pixels
         # A moving picture means that this is still the right window.
-        quiet_since = max(followed, picture.last_fine) if camera.window else followed
+        quiet_since = max(followed, moved) if camera.window else followed
         if now - quiet_since >= FOLLOW_EVERY:
             with contextlib.suppress(OBSSDKRequestError):  # Try again later.
                 camera.follow()
             followed = now
         if picture.should_warn(now):
-            if not pixels:
-                notify(camera.advice())
-            elif camera.is_out_of_sight():
-                notify("Zoom's picture is frozen, because its window is hidden. Click Zoom in the Dock.")
-            else:
-                picture.fine(now)  # Just a slide that nobody changes.
+            notify(camera.advice())
+        elif sight.should_warn(now):
+            notify("Zoom's window is hidden, so its picture may freeze. Click Zoom in the Dock.")
         if sound.should_warn(time.monotonic()):
             notify(f"No sound for {sound.limit} seconds. Check Zoom and OBS.")
         if sys.stdout.isatty():
