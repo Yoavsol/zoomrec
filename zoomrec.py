@@ -28,6 +28,14 @@ OBS_CONFIG = Path.home() / (
 )
 QUIET = 0.001  # Peak level below this (-60 dB) counts as silence. 1.0 is the loudest.
 NO_PICTURE_LIMIT = 15  # Seconds without a picture before a warning.
+FOLLOW_EVERY = 10  # Seconds between checks that Zoom's meeting is still in the same window.
+MEETING_WINDOWS = (  # The start of each name. OBS names a window "[app] title".
+    "[Zoom] Zoom Meeting",
+    "[Zoom] Zoom Webinar",
+    "[zoom.us] Zoom Meeting",  # The app's name in older versions.
+    "[zoom.us] Zoom Webinar",
+)
+WINDOW, APPLICATION = 1, 2  # OBS's numbers for Window Capture and Application Capture.
 STOP_KEY = b"\x05"  # Ctrl+E, for "end". Ctrl plus a letter is that letter's number: E is 5.
 CONNECTION_ERRORS = (OSError, ValueError, WebSocketException, OBSSDKError)
 
@@ -155,26 +163,86 @@ def is_open(app_id):
     return result.stdout.strip() != "false"
 
 
-def refresh_capture(client, source):
-    """Make OBS look for the Zoom app again.
+class Camera:
+    """Points the OBS source at Zoom's meeting window, and keeps it there.
 
-    OBS looks for it only once, when OBS starts. If Zoom had no visible window at that
-    moment, OBS records a black, silent video and never says so.
+    Application Capture films the desktop that you're looking at, so the picture turns black when
+    Zoom isn't on it. Window Capture films the window itself, on whichever desktop it is.
     """
-    settings = client.get_input_settings(source).input_settings
-    app_id = settings.get("application")
-    if settings.get("type") != 2 or not app_id:  # 2 is Application Capture.
-        return
-    if not is_open(app_id):
-        raise RecorderError(f"The app to record ({app_id}) isn't open. Join the meeting first.")
 
-    # OBS restarts a capture only if a setting changes, so flip the cursor setting and back.
-    cursor = settings.get("show_cursor", True)
-    client.set_input_settings(source, {"show_hidden_windows": True, "show_cursor": not cursor}, True)
-    client.get_input_properties_list_property_items(source, "type")  # Rebuilds OBS's list of apps.
-    time.sleep(0.5)
-    client.set_input_settings(source, {"show_cursor": cursor}, True)
-    time.sleep(1)
+    def __init__(self, client, source, names=MEETING_WINDOWS):
+        self.client = client
+        self.source = source
+        self.names = names
+        self.window = None  # The ID of the window being recorded, or None for all of Zoom.
+        settings = client.get_input_settings(source).input_settings
+        self.app_id = settings.get("application")
+        self.cursor = settings.get("show_cursor", True)
+        # Leave a source alone if it was set up to record something else.
+        self.follows = bool(self.app_id) and settings.get("type") in (WINDOW, APPLICATION)
+
+    def set(self, **settings):
+        self.client.set_input_settings(self.source, settings, True)
+
+    def window_names(self):
+        """Return {ID: name} for the windows on every desktop, and make OBS look for them again.
+
+        Ask OBS only for "window". Asking for "application" crashes OBS 33 if any app has no ID.
+        """
+        items = self.client.get_input_properties_list_property_items(self.source, "window")
+        return {item["itemValue"]: item["itemName"] for item in items.property_items if item["itemValue"]}
+
+    def aim(self):
+        """Before recording: find the meeting, and make OBS record it."""
+        if not self.follows:
+            return
+        if not is_open(self.app_id):
+            raise RecorderError(f"The app to record ({self.app_id}) isn't open. Join the meeting first.")
+        self.set(show_hidden_windows=True)  # Include windows on other desktops.
+        names = self.window_names()
+        self.window = find_meeting(names, self.names)
+        if self.window is None:
+            print(
+                "Couldn't find Zoom's meeting window, so recording all of Zoom's windows instead.\n"
+                "The picture will be black while another app is in full screen. If the meeting is\n"
+                "open, its window has a new name. Choose it with --window, for example:"
+            )
+            for name in sorted({name for name in names.values() if name.lower().startswith("[zoom")}):
+                print(f'  --window "{name}"')
+        self.restart()
+
+    def follow(self):
+        """While recording: if the meeting moved to another window, go after it."""
+        if not self.follows:
+            return
+        names = self.window_names()
+        window = find_meeting(names, self.names)
+        if window == self.window or not names:  # No names at all means that macOS didn't answer.
+            return
+        self.window = window
+        self.restart()
+
+    def restart(self):
+        """Start the capture again. OBS does that only if a setting changes, so flip the cursor."""
+        target = {"type": WINDOW, "window": self.window} if self.window else {"type": APPLICATION}
+        self.set(**target, show_cursor=not self.cursor)
+        time.sleep(0.2)  # OBS merges changes that arrive together.
+        self.set(show_cursor=self.cursor)
+        time.sleep(1)
+
+    def release(self):
+        """After recording: leave the source as the README sets it up."""
+        if self.follows:
+            self.set(type=APPLICATION)
+
+
+def find_meeting(names, wanted):
+    """Return the ID of the first window whose name starts with one of the wanted names."""
+    for start in wanted:
+        for window, name in names.items():
+            if name.startswith(start):
+                return window
+    return None
 
 
 def start_recording(client, wait=10):
@@ -233,14 +301,17 @@ def stop_key(terminal):
             termios.tcsetattr(terminal, termios.TCSAFLUSH, saved)
 
 
-def watch(client, source, sound, seconds, stop):
+def watch(client, camera, sound, seconds, stop):
     """Wait until time is up or stop is set. Return False if OBS stopped by itself."""
-    start = time.monotonic()
+    start = followed = time.monotonic()
     picture = Alarm(NO_PICTURE_LIMIT, start)
     while not stop.is_set() and (elapsed := time.monotonic() - start) < seconds:
         if not client.get_record_status().output_active:
             return False
-        if has_picture(client, source):
+        if time.monotonic() - followed >= FOLLOW_EVERY:
+            camera.follow()
+            followed = time.monotonic()
+        if has_picture(client, camera.source):
             picture.fine(time.monotonic())
         if picture.should_warn(time.monotonic()):
             notify("The picture is black. Leave full screen and go back to Zoom's desktop.")
@@ -252,11 +323,12 @@ def watch(client, source, sound, seconds, stop):
     return True
 
 
-def record(minutes, source, silence):
+def record(minutes, source, silence, windows):
     settings = read_settings()
     client = connect(settings)
     check_obs(client, source)
-    refresh_capture(client, source)
+    camera = Camera(client, source, windows)
+    camera.aim()
 
     if shutil.which("caffeinate"):  # Keep the Mac awake until this script ends.
         subprocess.Popen(["caffeinate", "-d", "-i", "-w", str(os.getpid())])
@@ -276,13 +348,17 @@ def record(minutes, source, silence):
         signal.signal(name, lambda *_: stop.set())
 
     with stop_key(sys.stdin.fileno()):
-        start_recording(client)
-        print(f"Recording for {minutes} min. Press Ctrl+E to stop early.")
-        if not watch(client, source, sound, minutes * 60, stop):
-            notify("OBS stopped recording early. Check its Output Timer and free disk space.")
-            return 1
-        notify(f"Saved to {stop_recording(client)}")
-        return 0
+        try:
+            start_recording(client)
+            print(f"Recording for {minutes} min. Press Ctrl+E to stop early.")
+            if not watch(client, camera, sound, minutes * 60, stop):
+                notify("OBS stopped recording early. Check its Output Timer and free disk space.")
+                return 1
+            notify(f"Saved to {stop_recording(client)}")
+            return 0
+        finally:
+            with contextlib.suppress(*CONNECTION_ERRORS):  # OBS may be gone.
+                camera.release()
 
 
 def positive(text):
@@ -297,10 +373,12 @@ def main():
     parser.add_argument("minutes", type=positive, help="how long to record")
     parser.add_argument("--source", default="macOS Screen Capture", help="OBS source to record")
     parser.add_argument("--silence", type=positive, default=60, help="seconds of silence before a warning")
+    parser.add_argument("--window", help="the window to record, if zoomrec can't find the meeting by itself")
     args = parser.parse_args()
+    windows = (args.window,) if args.window else MEETING_WINDOWS
 
     try:
-        return record(args.minutes, args.source, args.silence)
+        return record(args.minutes, args.source, args.silence, windows)
     except KeyboardInterrupt:
         return 130
     except RecorderError as error:
