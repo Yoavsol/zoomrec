@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 
 import obsws_python as obs
+import zoomrec_mac as mac
 from obsws_python.error import OBSSDKError, OBSSDKRequestError
 from websocket import WebSocketException
 
@@ -76,26 +77,6 @@ def loudest_peak(inputs, source):
             # Each channel is [average, peak, peak before the volume slider].
             return max((channel[1] for channel in item["inputLevelsMul"]), default=0.0)
     return 0.0
-
-
-def is_put_away(app_id, title):
-    """Is this window minimized, or its app hidden? None if macOS won't say.
-
-    It answers only if the Terminal is allowed under Privacy & Security > Accessibility.
-    """
-    script = """on run argv
-        tell application "System Events" to tell (first process whose bundle identifier is item 1 of argv)
-            if not visible then return true
-            return (value of attribute "AXMinimized" of (windows whose name is item 2 of argv)) contains true
-        end tell
-    end run"""
-    try:
-        result = subprocess.run(
-            ["osascript", "-e", script, app_id, title], capture_output=True, text=True, timeout=10
-        )
-    except subprocess.TimeoutExpired:  # macOS is asking for permission, and nobody has answered.
-        return None
-    return {"true": True, "false": False}.get(result.stdout.strip())
 
 
 def look(client, source):
@@ -200,6 +181,7 @@ class Camera:
         self.names = names
         self.window = None  # The ID of the window being recorded, or None for all of Zoom.
         self.still = Still(client, source)
+        self.parking = Parking()
         settings = client.get_input_settings(source).input_settings
         self.app_id = settings.get("application")
         self.cursor = settings.get("show_cursor", True)
@@ -233,25 +215,23 @@ class Camera:
             )
             for name in sorted({name for name in names.values() if name.lower().startswith("[zoom")}):
                 print(f'  --window "{name}"')
-        put_away = self.is_put_away(names)
-        if put_away:
-            raise RecorderError(
-                "Zoom's window is minimized or hidden, so its picture is frozen. Open it first. "
-                "It can stay behind other windows or on another desktop."
-            )
-        if put_away is None:
+        try:
+            self.parking.open()
+        except mac.MacError as error:
             print(
-                "Note: zoomrec can't warn you if Zoom gets minimized. To allow that, turn on your\n"
-                "terminal app in System Settings > Privacy & Security > Accessibility."
+                f"Note: zoomrec can't keep Zoom's picture moving while you can't see Zoom: {error}.\n"
+                "It records anyway, but the picture may freeze while you're in another desktop or\n"
+                "a full-screen app, and it does freeze while Zoom is minimized."
             )
         self.restart()
+        self.parking.tick(self.window)
 
-    def is_put_away(self, names=None):
-        """Is the meeting's window minimized or hidden? Then Zoom stops drawing it."""
-        if not self.window:
+    def is_out_of_sight(self):
+        """Is the meeting's window on no desktop that shows now? Then Zoom may stop drawing it."""
+        try:
+            return bool(self.window) and not mac.window_info(self.window)[1]
+        except mac.MacError:
             return False
-        name = (names or self.window_names()).get(self.window, "")
-        return is_put_away(self.app_id, name.split("] ", 1)[-1])
 
     def follow(self):
         """While recording: if the meeting moved to another window, go after it."""
@@ -290,10 +270,96 @@ class Camera:
         return "The picture is black. Leave full screen and go back to Zoom's desktop."
 
     def release(self):
-        """After recording: leave OBS as the README sets it up."""
+        """After recording: put Zoom's window back, and leave OBS as the README sets it up."""
+        self.parking.close()
         self.still.close()
         if self.follows:
             self.set(type=APPLICATION)
+
+
+class Parking:
+    """Keeps Zoom drawing while you can't see it.
+
+    Zoom often stops drawing when its window isn't on a desktop that shows: behind a full-screen
+    app, on another desktop, or in the Dock. So when that happens, move the window to an invisible
+    display, where it always shows. When you click Zoom in the Dock, bring it back.
+    """
+
+    def __init__(self):
+        self.display = None
+        self.window = None
+        self.home = None  # Where the window was before we moved it.
+        self.unseen = 0  # How many looks in a row the window was out of sight.
+        self.was_front = False
+
+    def open(self):
+        mac.ask_for_control()
+        self.display = mac.InvisibleDisplay()
+        time.sleep(1)  # macOS needs a moment to arrange its displays.
+        self.display.tuck_away()
+
+    def tick(self, number):
+        """Look where the meeting's window is, and move it if needed. Call this often."""
+        if not self.display:
+            return
+        with contextlib.suppress(mac.MacError):  # The window closed, or Zoom is busy. Try again.
+            if not self.window or self.window.number != number:
+                self.forget()
+                if not number:
+                    return
+                self.window = mac.Window(number)
+            _, seen, frame = mac.window_info(number)
+            front = self.window.is_front()
+            clicked, self.was_front = front and not self.was_front, front
+            self.unseen = 0 if seen else self.unseen + 1
+            if self.display.holds(frame) and not self.window.is_minimized():
+                if clicked:
+                    self.bring_back()
+            elif self.unseen >= 2:  # Not only passing by, as when you swipe between desktops.
+                self.park(front)
+
+    def park(self, front):
+        user = None
+        if self.window.is_full_screen():
+            user = mac.Focus()
+            self.window.leave_full_screen()  # This shows Zoom for a moment.
+        self.home = mac.window_info(self.window.number)[2]
+        there = self.display.bounds()
+        self.window.move(
+            there.x, there.y + 30,  # Below the menu bar.
+            min(self.home.width, there.width), min(self.home.height, there.height - 30),
+        )
+        if self.window.is_minimized():
+            self.window.restore()
+        if front:  # Otherwise clicking Zoom in the Dock wouldn't change anything.
+            mac.focus_on_finder()
+        elif user:
+            user.give_back()
+        self.was_front = self.window.is_front()
+        self.unseen = 0
+
+    def bring_back(self, activate=True):
+        home = self.home or mac.Rect(60, 60, 1200, 750)
+        self.window.move(home.x, home.y, home.width, home.height)
+        self.window.move_siblings(self.display, home.x + 60, home.y + 60)
+        time.sleep(0.3)
+        if activate and not mac.window_info(self.window.number)[1]:  # On a desktop behind this one.
+            self.window.bring_to_front()
+
+    def forget(self):
+        if self.window:
+            self.window.close()
+        self.window = None
+        self.unseen, self.was_front = 0, False
+
+    def close(self):
+        if self.display:
+            with contextlib.suppress(mac.MacError):
+                if self.window and self.display.holds(mac.window_info(self.window.number)[2]):
+                    self.bring_back(activate=False)
+            self.forget()
+            self.display.close()
+            self.display = None
 
 
 class Still:
@@ -439,6 +505,7 @@ def watch(client, camera, sound, seconds, stop):
     while not stop.is_set() and (elapsed := time.monotonic() - start) < seconds:
         if not client.get_record_status().output_active:
             return False
+        camera.parking.tick(camera.window)
         pixels = camera.still.look()
         now = time.monotonic()
         if pixels and pixels != last:
@@ -457,8 +524,8 @@ def watch(client, camera, sound, seconds, stop):
         if picture.should_warn(now):
             if not pixels:
                 notify(camera.advice())
-            elif camera.is_put_away():
-                notify("Zoom is minimized or hidden, so its picture is frozen. Open its window again.")
+            elif camera.is_out_of_sight():
+                notify("Zoom's picture is frozen, because its window is hidden. Click Zoom in the Dock.")
             else:
                 picture.fine(now)  # Just a slide that nobody changes.
         if sound.should_warn(time.monotonic()):

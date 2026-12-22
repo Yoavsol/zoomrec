@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import pytest
 
 import zoomrec
+import zoomrec_mac as mac
 from zoomrec import Alarm, Camera, RecorderError, clock, look, loudest_peak, read_settings
 
 
@@ -110,7 +111,7 @@ def sent(client):
 @pytest.fixture(autouse=True)
 def zoom_is_open(monkeypatch):
     monkeypatch.setattr(zoomrec, "is_open", lambda app_id: True)
-    monkeypatch.setattr(zoomrec, "is_put_away", lambda app_id, title: False)
+    monkeypatch.setattr(zoomrec.Parking, "open", lambda self: None)  # Don't touch the real screen.
     monkeypatch.setattr(zoomrec.time, "sleep", lambda seconds: None)
 
 
@@ -216,14 +217,14 @@ def test_the_held_picture_is_never_an_empty_one(monkeypatch, tmp_path):
     assert (tmp_path / "still.jpg").read_text() == "meeting"
 
 
-def run_watch(monkeypatch, seconds, put_away=False, window=7):
+def run_watch(monkeypatch, seconds, hidden=False, window=7):
     """Watch a recording that shows one letter per second, where "-" is no picture."""
     now, warnings = [0], []
     monkeypatch.setattr(zoomrec.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(zoomrec, "notify", warnings.append)
     camera = Mock(window=window)
     camera.still.look.side_effect = lambda: None if seconds[now[0]] == "-" else seconds[now[0]]
-    camera.is_put_away.return_value = put_away
+    camera.is_out_of_sight.return_value = hidden
     camera.advice.return_value = "No picture"
     stop = Mock()
     stop.is_set.return_value = False
@@ -235,17 +236,16 @@ def run_watch(monkeypatch, seconds, put_away=False, window=7):
 
 
 @pytest.mark.parametrize(
-    "seconds, put_away, expected",
+    "seconds, hidden, expected",
     [
         ("A" * 60, False, []),  # A slide that nobody changes.
-        ("A" * 60, None, []),  # The same, and macOS won't say if Zoom is minimized.
-        ("A" * 60, True, ["Zoom is minimized"]),  # Once, not every 15 seconds.
+        ("A" * 60, True, ["Zoom's picture is frozen"]),  # Once, not every 15 seconds.
         ("AB" + "-" * 58, False, ["No picture"]),
         ("AB" + "-" * 10 + "CD" * 24, False, []),  # A long look at Mission Control.
     ],
 )
-def test_warns_only_when_the_picture_is_really_lost(monkeypatch, seconds, put_away, expected):
-    _, warnings = run_watch(monkeypatch, seconds, put_away)
+def test_warns_only_when_the_picture_is_really_lost(monkeypatch, seconds, hidden, expected):
+    _, warnings = run_watch(monkeypatch, seconds, hidden)
     assert [text[: len(start)] for text, start in zip(warnings, expected)] == expected
     assert len(warnings) == len(expected)
 
@@ -273,16 +273,134 @@ def test_looks_for_a_new_window_only_when_needed(monkeypatch, seconds, window, l
     assert camera.follow.call_count == looks
 
 
-@pytest.mark.parametrize("put_away, message", [(True, "minimized or hidden"), (None, "Accessibility")])
-def test_checks_for_a_minimized_zoom_before_recording(monkeypatch, capsys, put_away, message):
-    monkeypatch.setattr(zoomrec, "is_put_away", lambda app_id, title: put_away)
+class FakeWindow:
+    """Zoom's window on a Mac whose real display is 1470 wide. The invisible one is to its right."""
+
+    HOME = mac.Rect(0, 33, 1470, 848)
+
+    def __init__(self, number=7):
+        self.number, self.frame = number, self.HOME
+        self.seen = self.front = True
+        self.minimized = self.full_screen = False
+        self.activated = 0
+
+    def is_front(self):
+        return self.front
+
+    def is_minimized(self):
+        return self.minimized
+
+    def is_full_screen(self):
+        return self.full_screen
+
+    def leave_full_screen(self):
+        self.full_screen = False
+
+    def restore(self):
+        self.minimized = False
+
+    def move(self, *frame):
+        self.frame, self.seen = mac.Rect(*frame), True
+
+    def move_siblings(self, display, x, y):
+        pass
+
+    def bring_to_front(self):
+        self.activated += 1
+
+    def close(self):
+        pass
+
+
+@pytest.fixture
+def zoom(monkeypatch):
+    window = FakeWindow()
+    monkeypatch.setattr(mac, "Window", lambda number: setattr(window, "number", number) or window)
+    monkeypatch.setattr(mac, "window_info", lambda number: (1, window.seen, window.frame))
+    monkeypatch.setattr(mac, "focus_on_finder", lambda: setattr(window, "front", False))
+    window.focus = Mock()
+    monkeypatch.setattr(mac, "Focus", lambda: window.focus)
+    return window
+
+
+@pytest.fixture
+def parking(zoom):
+    parking = zoomrec.Parking()
+    parking.display = Mock()
+    parking.display.bounds.return_value = mac.Rect(1470, 956, 1920, 1080)
+    parking.display.holds.side_effect = lambda frame: frame.x >= 1470
+    parking.tick(7)
+    return parking
+
+
+def test_zoom_is_parked_when_you_leave_it_and_comes_back_when_you_click_it(parking, zoom):
+    zoom.front = zoom.seen = False  # You went to a full-screen app.
+    parking.tick(7)
+    assert zoom.frame is zoom.HOME  # Maybe you're only passing by.
+    parking.tick(7)
+    assert (zoom.frame.x, zoom.frame.width) == (1470, 1470)
+
+    for _ in range(5):
+        parking.tick(7)
+    assert zoom.frame.x == 1470
+    zoom.front = True  # You clicked it in the Dock.
+    parking.tick(7)
+    assert zoom.frame.x == 0
+
+
+def test_zoom_stays_when_other_windows_only_cover_it(parking, zoom):
+    zoom.front = False
+    for _ in range(5):
+        parking.tick(7)
+    assert zoom.frame is zoom.HOME
+
+
+def test_a_minimized_zoom_is_parked_and_can_be_clicked_again(parking, zoom):
+    zoom.minimized, zoom.seen = True, False  # Zoom is still the front app.
+    parking.tick(7)
+    parking.tick(7)
+    assert not zoom.minimized and not zoom.front and zoom.frame.x == 1470
+    zoom.front = True
+    parking.tick(7)
+    assert zoom.frame.x == 0
+
+
+def test_leaving_zooms_own_full_screen_gives_you_back_your_app(parking, zoom):
+    zoom.full_screen, zoom.front, zoom.seen = True, False, False
+    parking.tick(7)
+    parking.tick(7)
+    assert zoom.frame.x == 1470
+    zoom.focus.give_back.assert_called_once()
+
+
+def test_a_new_meeting_never_stays_on_the_invisible_display(parking, zoom):
+    zoom.frame = mac.Rect(1500, 1000, 900, 600)  # It opened there by itself.
+    parking.tick(8)
+    assert zoom.frame.x == 60
+
+
+def test_zoom_is_back_when_the_recording_ends(parking, zoom):
+    zoom.front = zoom.seen = False
+    parking.tick(7)
+    parking.tick(7)
+    display = parking.display
+    parking.close()
+    assert (zoom.frame.x, zoom.activated) == (0, 0)  # Without taking over your screen.
+    display.close.assert_called_once()
+
+
+def test_a_closed_window_or_a_busy_zoom_never_stops_the_recording(parking, monkeypatch):
+    monkeypatch.setattr(mac, "window_info", Mock(side_effect=mac.MacError("the window is gone")))
+    parking.tick(7)
+    parking.close()
+
+
+def test_records_without_the_invisible_display(monkeypatch, capsys):
+    monkeypatch.setattr(zoomrec.Parking, "open", Mock(side_effect=mac.MacError("no such thing")))
     camera = Camera(fake_obs(ZOOM_WINDOWS), "Zoom")
-    if put_away:
-        with pytest.raises(RecorderError, match=message):
-            camera.aim()
-    else:
-        camera.aim()
-        assert message in capsys.readouterr().out
+    camera.aim()
+    assert camera.window == 10
+    assert "no such thing" in capsys.readouterr().out
 
 
 def test_stop_recording_waits_for_obs(monkeypatch):
