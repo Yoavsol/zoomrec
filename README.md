@@ -31,13 +31,14 @@ Press **Ctrl+E** to stop early. The recording is still saved.
 
 ## Known limitations
 
-- **Minimizing or hiding Zoom** (the yellow button, or `Cmd+H`) freezes the picture, because Zoom
-  itself stops drawing. The sound continues, and `zoomrec` [can warn you](#optional-the-minimize-warning).
-  Cover Zoom with other windows instead.
+- **Hiding Zoom** with `Cmd+H` freezes the picture, because Zoom stops drawing. The sound continues,
+  and `zoomrec` warns you after 15 seconds. Minimizing it is fine.
 - **Zoom's minimal view** isn't recorded. The recording holds the last picture until you leave it.
-- **Mission Control:** the recording holds the last picture while it's open. The sound continues.
-  Zoom sometimes stays frozen afterwards. `zoomrec` then restarts the capture, which can drop about
-  half a second of sound.
+- **Mission Control** while Zoom is on your screen: the recording holds the last picture until you
+  close it. The sound continues. If Zoom stays frozen afterwards, `zoomrec` restarts the capture,
+  which can drop about half a second of sound.
+- **Without the Accessibility permission,** the picture can freeze while you can't see Zoom. See
+  [Setup](#allow-zoomrec-to-move-zooms-window).
 - **Lost connection:** if OBS closes during a recording, `zoomrec` tells you, but doesn't reconnect.
 - **Mac only.**
 
@@ -50,10 +51,17 @@ zoomrec  <-- WebSocket (127.0.0.1) -->  OBS  <-- picture + sound --  Zoom
 OBS does the recording. `zoomrec` is a small Python remote control for it, using
 OBS's built-in WebSocket server.
 
-OBS's Application Capture films the desktop you're looking at, so its picture turns black when
-another app is in full screen. While recording, `zoomrec` switches OBS to Window Capture, which films
-Zoom's meeting window itself, on whichever desktop it is. If the meeting moves to a new window,
-`zoomrec` follows it within about 15 seconds. When it's done, it switches OBS back.
+Two things keep the picture alive while you do something else:
+
+1. **OBS films the window, not the desktop.** OBS's Application Capture films the desktop you're
+   looking at, so its picture turns black when another app is in full screen. While recording,
+   `zoomrec` switches OBS to Window Capture, which films Zoom's meeting window wherever it is. If the
+   meeting moves to a new window, `zoomrec` follows it within about 15 seconds.
+2. **Zoom's window never goes out of sight.** Zoom often stops drawing when its window isn't on a
+   desktop that shows. So when you leave it, `zoomrec` moves the window to an invisible display, and
+   when you click Zoom in the Dock, it brings the window back.
+
+When it's done, it puts everything back.
 
 ## Setup
 
@@ -90,11 +98,16 @@ echo 'alias zoomrec="$HOME/.zoomrec/bin/zoomrec"' >> ~/.zshrc
 source ~/.zshrc
 ```
 
-### Optional: the minimize warning
+### Allow zoomrec to move Zoom's window
 
-To notice that Zoom was minimized, `zoomrec` needs your terminal app to be turned on in **System
-Settings > Privacy & Security > Accessibility**. macOS may also ask once to let it control "System
-Events". Without this, everything else works, but you won't get that warning.
+The first time you run `zoomrec`, macOS asks to let your terminal app control this computer. Turn it
+on in **System Settings > Privacy & Security > Accessibility**, then quit and reopen the terminal.
+This applies to everything you run in that terminal app, so turn it on only if that's fine with you.
+
+Without it, `zoomrec` still records, but the picture can freeze while you can't see Zoom.
+
+In **System Settings > Desktop & Dock**, keep **Displays have separate Spaces** on. It's on unless
+you changed it.
 
 ## Use
 
@@ -104,8 +117,14 @@ Events". Without this, everything else works, but you won't get that warning.
 ### Using your Mac while it records
 
 - **You can** use any app in full screen, including Zoom, switch desktops, open Mission Control,
-  cover Zoom with other windows, or make its window small.
-- **Don't** minimize or hide Zoom, or use its minimal view. The picture stops until you open it again.
+  cover Zoom with other windows, make its window small or minimize it.
+- **Don't** hide Zoom with `Cmd+H`, or use its minimal view. The picture stops until you open it again.
+
+**Where did Zoom go?** When you leave Zoom's desktop or minimize it, its window waits on the invisible
+display. Click Zoom in the Dock to bring it back. When the recording ends, it comes back by itself.
+
+If you leave Zoom's own full screen, you'll see its desktop for about half a second, and Zoom is a
+normal window from then on.
 
 ### Options
 
@@ -120,14 +139,19 @@ You don't need these for normal use.
 
 ### After an update of macOS, OBS or Zoom
 
-`zoomrec` uses only documented features of macOS and OBS, so most updates shouldn't affect it. The
-part most likely to change is the name of Zoom's meeting window. If `zoomrec` can't find it, it
-still records all of Zoom, and prints the names of Zoom's windows. Pick the meeting with `--window`.
-You don't need to change the code. To make it permanent, add it to the alias in `~/.zshrc`:
+Nothing here should need a change to the code. If an update breaks something, `zoomrec` tells you and
+records without the broken part:
 
-```bash
-alias zoomrec="$HOME/.zoomrec/bin/zoomrec --window '[Zoom] New Title'"
-```
+- **Zoom's window has a new name:** `zoomrec` records all of Zoom, and prints the names of its windows.
+  Pick the meeting with `--window`. To make it permanent, add it to the alias in `~/.zshrc`:
+
+  ```bash
+  alias zoomrec="$HOME/.zoomrec/bin/zoomrec --window '[Zoom] New Title'"
+  ```
+
+- **The invisible display stops working:** `zoomrec` says so when it starts. Until it's fixed, keep Zoom
+  on the desktop you're using. Covering it with other windows is fine. This is the only part that uses
+  a macOS feature that Apple doesn't document, and it's all in `zoomrec_mac.py`.
 
 ## Good to know
 
