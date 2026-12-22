@@ -2,13 +2,14 @@ import base64
 import json
 import os
 import termios
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 import zoomrec
-from zoomrec import Alarm, Camera, RecorderError, clock, has_picture, loudest_peak, read_settings
+from zoomrec import Alarm, Camera, RecorderError, clock, look, loudest_peak, read_settings
 
 
 def test_warns_once_per_loss():
@@ -34,7 +35,7 @@ def test_a_black_window_is_a_picture_but_an_empty_one_is_not(solid_rows, expecte
     client.get_source_screenshot.return_value.image_data = (
         "data:image/tiff;base64," + base64.b64encode(tiff).decode()
     )
-    assert has_picture(client, "Zoom") is expected
+    assert (look(client, "Zoom") is not None) is expected
 
 
 def test_loudest_peak_uses_only_the_chosen_source():
@@ -98,6 +99,7 @@ def fake_obs(windows, **settings):
     client.get_input_properties_list_property_items.side_effect = lambda source, name: SimpleNamespace(
         property_items=[{"itemValue": number, "itemName": title} for number, title in windows.items()]
     )
+    client.get_scene_item_list.return_value.scene_items = []
     return client
 
 
@@ -174,6 +176,63 @@ def test_refuses_when_zoom_is_closed(monkeypatch):
     monkeypatch.setattr(zoomrec, "is_open", lambda app_id: False)
     with pytest.raises(RecorderError, match="isn't open"):
         Camera(fake_obs(ZOOM_WINDOWS), "Zoom").aim()
+
+
+@pytest.mark.parametrize("bounds, width", [("OBS_BOUNDS_SCALE_INNER", 900), ("OBS_BOUNDS_NONE", 1280)])
+def test_the_held_picture_sits_right_under_zoom(bounds, width):
+    client = fake_obs(ZOOM_WINDOWS)
+    client.get_video_settings.return_value = SimpleNamespace(base_width=1280, base_height=720)
+    client.create_input.return_value.scene_item_id = 5
+    place = {"positionX": 0, "boundsType": bounds, "boundsWidth": 900, "sourceWidth": 2940}
+    client.get_scene_item_list.return_value.scene_items = [
+        {"sourceName": "Zoom", "sceneItemId": 1, "sceneItemIndex": 3, "sceneItemTransform": place}
+    ]
+    camera = Camera(client, "Zoom")
+    camera.aim()
+    _, layer, used = client.set_scene_item_transform.call_args.args
+    assert (layer, used["boundsWidth"], "sourceWidth" in used) == (5, width, False)
+    assert client.set_scene_item_index.call_args.args[1:] == (5, 3)
+    camera.release()
+    assert not camera.still.folder.exists()
+
+
+def test_the_held_picture_is_never_an_empty_one(monkeypatch, tmp_path):
+    camera = Camera(fake_obs(ZOOM_WINDOWS), "Zoom")
+    still = camera.still
+    still.on, still.folder = True, tmp_path
+
+    def save(request, data):
+        Path(data["imageFilePath"]).write_text(picture)
+
+    still.client.send.side_effect = save
+    for picture, seen in [("meeting", b"pixels"), ("empty", None)]:
+        monkeypatch.setattr(zoomrec, "look", lambda client, source: seen)
+        assert still.look() == seen
+    assert (tmp_path / "still.jpg").read_text() == "meeting"
+
+
+@pytest.mark.parametrize(
+    "seconds, restarts",
+    [
+        ("ABCDEFGHIJ", 0),  # Moving all the time.
+        ("AAAAAAAAAA", 0),  # A slide that nobody changes. Restarting would only drop some sound.
+        ("AB---CDEFG", 0),  # Mission Control, and Zoom moves again by itself.
+        ("AB---BBBBB", 1),  # Mission Control, and Zoom stays frozen. One restart is enough.
+    ],
+)
+def test_wakes_zoom_only_if_it_froze(monkeypatch, seconds, restarts):
+    now = [0]
+    monkeypatch.setattr(zoomrec.time, "monotonic", lambda: now[0])
+    camera = Mock()
+    camera.still.look.side_effect = lambda: None if seconds[now[0]] == "-" else seconds[now[0]]
+    camera.is_put_away.return_value = False
+    stop = Mock()
+    stop.is_set.return_value = False
+    stop.wait.side_effect = lambda _: now.__setitem__(0, now[0] + 1)
+    sound = Mock()
+    sound.should_warn.return_value = False
+    assert zoomrec.watch(Mock(), camera, sound, len(seconds), stop) is True
+    assert camera.restart.call_count == restarts
 
 
 def test_stop_recording_waits_for_obs(monkeypatch):

@@ -14,6 +14,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import termios
 import threading
 import time
@@ -28,6 +29,7 @@ OBS_CONFIG = Path.home() / (
 )
 QUIET = 0.001  # Peak level below this (-60 dB) counts as silence. 1.0 is the loudest.
 NO_PICTURE_LIMIT = 15  # Seconds without a picture before a warning.
+FROZEN_LIMIT = 3  # Seconds that Zoom gets to move again after Mission Control.
 FOLLOW_EVERY = 10  # Seconds between checks that Zoom's meeting is still in the same window.
 MEETING_WINDOWS = (  # The start of each name. OBS names a window "[app] title".
     "[Zoom] Zoom Meeting",
@@ -36,6 +38,7 @@ MEETING_WINDOWS = (  # The start of each name. OBS names a window "[app] title".
     "[zoom.us] Zoom Webinar",
 )
 WINDOW, APPLICATION = 1, 2  # OBS's numbers for Window Capture and Application Capture.
+STILL = "zoomrec still"  # The name of our temporary OBS source.
 STOP_KEY = b"\x05"  # Ctrl+E, for "end". Ctrl plus a letter is that letter's number: E is 5.
 CONNECTION_ERRORS = (OSError, ValueError, WebSocketException, OBSSDKError)
 
@@ -75,20 +78,21 @@ def loudest_peak(inputs, source):
     return 0.0
 
 
-def has_picture(client, source):
-    """Can OBS see a window? Where it sees nothing, its picture is transparent, not black.
+def look(client, source):
+    """Return a tiny copy of what OBS sees, or None if it sees no window.
 
-    So a dark meeting still counts as a picture. The Mac's menu bar alone (3%) doesn't.
+    Where OBS sees nothing, its picture is transparent, not black. So a dark meeting still counts
+    as a picture. The Mac's menu bar alone (3%) doesn't.
     """
-    width, height = 64, 36  # A tiny screenshot is enough.
+    width, height = 64, 36
     try:
         shot = client.get_source_screenshot(source, "tiff", width, height, -1).image_data
     except OBSSDKRequestError:  # OBS has nothing to take a screenshot of.
-        return False
+        return None
     # The pixels start at byte 8. Each is red, green, blue, alpha, and alpha 0 is transparent.
     pixels = base64.b64decode(shot.split(",")[1])[8 : 8 + width * height * 4]
     solid = sum(alpha > 127 for alpha in pixels[3::4])
-    return solid > 0.05 * width * height
+    return pixels if solid > 0.05 * width * height else None
 
 
 def clock(seconds):
@@ -175,6 +179,7 @@ class Camera:
         self.source = source
         self.names = names
         self.window = None  # The ID of the window being recorded, or None for all of Zoom.
+        self.still = Still(client, source)
         settings = client.get_input_settings(source).input_settings
         self.app_id = settings.get("application")
         self.cursor = settings.get("show_cursor", True)
@@ -224,16 +229,93 @@ class Camera:
 
     def restart(self):
         """Start the capture again. OBS does that only if a setting changes, so flip the cursor."""
+        if not self.follows:
+            return
         target = {"type": WINDOW, "window": self.window} if self.window else {"type": APPLICATION}
         self.set(**target, show_cursor=not self.cursor)
         time.sleep(0.2)  # OBS merges changes that arrive together.
         self.set(show_cursor=self.cursor)
         time.sleep(1)
+        if self.window and not self.still.on:
+            with contextlib.suppress(OBSSDKRequestError):  # Nice to have. Record without it.
+                self.still.add()
+        elif not self.window and self.still.on:  # It would show around Zoom's smaller windows.
+            self.still.remove()
 
     def release(self):
-        """After recording: leave the source as the README sets it up."""
+        """After recording: leave OBS as the README sets it up."""
+        self.still.close()
         if self.follows:
             self.set(type=APPLICATION)
+
+
+class Still:
+    """The last good picture, in a layer under the live one.
+
+    macOS gives OBS an empty picture while Mission Control is open. This layer shows through it,
+    so the recording holds the last picture for those seconds instead of turning black.
+    """
+
+    def __init__(self, client, source):
+        self.client = client
+        self.source = source
+        self.folder = None
+        self.on = False
+
+    def add(self):
+        """Put the layer in OBS's current scene, right under the source and in the same place."""
+        self.remove()  # One may be left from a crash.
+        scene = self.client.get_current_program_scene().current_program_scene_name
+        items = self.client.get_scene_item_list(scene).scene_items
+        item = next((item for item in items if item["sourceName"] == self.source), None)
+        if item is None:
+            return
+        place = item["sceneItemTransform"]
+        if place["boundsType"] == "OBS_BOUNDS_NONE":
+            # A fixed scale suits only one window size. Fit any size into the whole video instead.
+            video = self.client.get_video_settings()
+            place = {
+                "positionX": 0, "positionY": 0, "alignment": 5, "boundsAlignment": 0,
+                "boundsType": "OBS_BOUNDS_SCALE_INNER",
+                "boundsWidth": video.base_width, "boundsHeight": video.base_height,
+            }
+            self.client.set_scene_item_transform(scene, item["sceneItemId"], place)
+        place = {
+            key: value for key, value in place.items()
+            if key in ("positionX", "positionY", "alignment") or key.startswith("bounds")
+        }
+        self.folder = self.folder or Path(tempfile.mkdtemp(prefix="zoomrec-"))  # Private to this user.
+        settings = {"file": str(self.folder / "still.jpg")}
+        layer = self.client.create_input(scene, STILL, "image_source", settings, True).scene_item_id
+        self.client.set_scene_item_transform(scene, layer, place)
+        self.client.set_scene_item_index(scene, layer, item["sceneItemIndex"])
+        self.on = True
+
+    def look(self):
+        """Like look(), but also keep the picture if it's good. OBS reloads the file by itself."""
+        if not self.on:
+            return look(self.client, self.source)
+        new = self.folder / "new.jpg"
+        request = {
+            "sourceName": self.source, "imageFormat": "jpg", "imageFilePath": str(new), "imageWidth": 1280
+        }
+        with contextlib.suppress(OBSSDKRequestError):  # Nothing to save.
+            self.client.send("SaveSourceScreenshot", request)
+        pixels = look(self.client, self.source)
+        if pixels and new.exists():  # Good after saving, so good while saving.
+            new.replace(self.folder / "still.jpg")  # In one step, so OBS never reads half a file.
+        return pixels
+
+    def remove(self):
+        self.on = False
+        with contextlib.suppress(OBSSDKRequestError):  # It isn't there.
+            self.client.remove_input(STILL)
+            time.sleep(0.5)  # OBS needs a moment before the name is free again.
+
+    def close(self):
+        if self.folder:
+            shutil.rmtree(self.folder, ignore_errors=True)
+        self.remove()
 
 
 def find_meeting(names, wanted):
@@ -305,21 +387,31 @@ def watch(client, camera, sound, seconds, stop):
     """Wait until time is up or stop is set. Return False if OBS stopped by itself."""
     start = followed = time.monotonic()
     picture = Alarm(NO_PICTURE_LIMIT, start)
+    last = b""  # The previous look. None means that there was no picture.
+    back = None  # When the picture came back, until it moves.
     while not stop.is_set() and (elapsed := time.monotonic() - start) < seconds:
         if not client.get_record_status().output_active:
             return False
         if time.monotonic() - followed >= FOLLOW_EVERY:
             camera.follow()
             followed = time.monotonic()
-        if has_picture(client, camera.source):
-            picture.fine(time.monotonic())
+        pixels = camera.still.look()
+        now = time.monotonic()
+        if pixels:
+            picture.fine(now)
+        if pixels and pixels != last:
+            back = now if last is None else None
+        elif pixels and back and now - back >= FROZEN_LIMIT:
+            camera.restart()  # Zoom can stay frozen after Mission Control. This wakes it up.
+            back = None
+        last = pixels
         if picture.should_warn(time.monotonic()):
             notify("The picture is black. Leave full screen and go back to Zoom's desktop.")
         if sound.should_warn(time.monotonic()):
             notify(f"No sound for {sound.limit} seconds. Check Zoom and OBS.")
         if sys.stdout.isatty():
             print(f"\rRecording {clock(elapsed)} of {clock(seconds)}", end="", flush=True)
-        stop.wait(1)
+        stop.wait(0.5)
     return True
 
 
@@ -327,8 +419,6 @@ def record(minutes, source, silence, windows):
     settings = read_settings()
     client = connect(settings)
     check_obs(client, source)
-    camera = Camera(client, source, windows)
-    camera.aim()
 
     if shutil.which("caffeinate"):  # Keep the Mac awake until this script ends.
         subprocess.Popen(["caffeinate", "-d", "-i", "-w", str(os.getpid())])
@@ -347,8 +437,10 @@ def record(minutes, source, silence, windows):
     for name in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(name, lambda *_: stop.set())
 
+    camera = Camera(client, source, windows)
     with stop_key(sys.stdin.fileno()):
         try:
+            camera.aim()
             start_recording(client)
             print(f"Recording for {minutes} min. Press Ctrl+E to stop early.")
             if not watch(client, camera, sound, minutes * 60, stop):
