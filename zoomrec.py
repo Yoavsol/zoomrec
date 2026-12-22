@@ -228,9 +228,8 @@ class Camera:
         self.window = find_meeting(names, self.names)
         if self.window is None:
             print(
-                "Couldn't find Zoom's meeting window, so recording all of Zoom's windows instead.\n"
-                "The picture will be black while another app is in full screen. If the meeting is\n"
-                "open, its window has a new name. Choose it with --window, for example:"
+                "No meeting window yet, so recording all of Zoom. This switches to the meeting when\n"
+                "it opens. Is it open already? Then choose its window with --window. For example:"
             )
             for name in sorted({name for name in names.values() if name.lower().startswith("[zoom")}):
                 print(f'  --window "{name}"')
