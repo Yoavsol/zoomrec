@@ -3,8 +3,8 @@
 There are two: an invisible display, and moving another app's window onto it. zoomrec can record
 without them, so every failure here is a MacError, which it reports once and then carries on.
 
-If a macOS update breaks something, this is the file to look at. Only InvisibleDisplay uses a
-feature that Apple doesn't document (CGVirtualDisplay, which other virtual display apps use too).
+If a macOS update breaks something, this is the file to look at. Apple doesn't document two of the
+features here, but many other apps use them too: CGVirtualDisplay and _AXUIElementGetWindow.
 """
 
 import contextlib
@@ -15,6 +15,7 @@ from ctypes import POINTER, byref, c_bool, c_char_p, c_double, c_int, c_long, c_
 FRAMEWORKS = "/System/Library/Frameworks/{0}.framework/{0}"
 UTF8 = 0x08000100
 POINT, SIZE = 1, 2  # The kinds of AXValue that we use.
+MOUSE_UP, MODIFIER = 2, 12  # The kinds of CGEvent that we use.
 SELF_ONLY = 0  # kCGConfigureForAppOnly: macOS forgets the change when zoomrec ends.
 
 
@@ -65,18 +66,20 @@ try:
         CGBeginDisplayConfiguration=(c_int, POINTER(c_void_p)),
         CGConfigureDisplayOrigin=(c_int, c_void_p, c_uint32, c_int, c_int),
         CGCompleteDisplayConfiguration=(c_int, c_void_p, c_uint32),
+        CGEventSourceSecondsSinceLastEventType=(c_double, c_int, c_uint32),
     )
     ax = load(
         FRAMEWORKS.format("ApplicationServices"),
         AXIsProcessTrustedWithOptions=(c_bool, c_void_p),
-        AXUIElementCreateSystemWide=(c_void_p,),
+        GetFrontProcess=(c_int, c_void_p),
+        GetProcessPID=(c_int, c_void_p, POINTER(c_int)),
         AXUIElementCreateApplication=(c_void_p, c_int),
+        _AXUIElementGetWindow=(c_int, c_void_p, POINTER(c_uint32)),
         AXUIElementSetMessagingTimeout=(c_int, c_void_p, ctypes.c_float),
         AXUIElementCopyAttributeValue=(c_int, c_void_p, c_void_p, POINTER(c_void_p)),
         AXUIElementSetAttributeValue=(c_int, c_void_p, c_void_p, c_void_p),
         AXUIElementPerformAction=(c_int, c_void_p, c_void_p),
         AXValueCreate=(c_void_p, c_int, c_void_p),
-        AXValueGetValue=(c_bool, c_void_p, c_int, c_void_p),
     )
     objc = load(
         "/usr/lib/libobjc.dylib",
@@ -161,8 +164,6 @@ class InvisibleDisplay:
     WIDTH, HEIGHT = 1920, 1080
 
     def __init__(self):
-        if PROBLEM:
-            raise MacError(str(PROBLEM))
         # Without this setting, which is on unless changed, full screen covers every display.
         if cf.CFPreferencesGetAppBooleanValue(text("spans-displays"), text("com.apple.spaces"), None):
             raise MacError('"Displays have separate Spaces" is off in System Settings > Desktop & Dock')
@@ -219,33 +220,36 @@ class InvisibleDisplay:
             self.display = None
 
 
-class Focus:
-    """The app that you're using now, to give it back the keyboard."""
+def front_app():
+    """Return the process of the app that you're using now, or 0 if macOS doesn't say.
 
-    def __init__(self):
-        everything = ax.AXUIElementCreateSystemWide()
-        app = c_void_p()
-        ax.AXUIElementCopyAttributeValue(everything, text("AXFocusedApplication"), byref(app))
-        cf.CFRelease(everything)
-        self.app = app.value
-
-    def give_back(self):
-        if self.app:
-            ax.AXUIElementSetAttributeValue(self.app, text("AXFrontmost"), TRUE)
-            cf.CFRelease(self.app)
-            self.app = None
+    These functions are old, but the newer ways give an error for some apps, or an old answer.
+    """
+    process, pid = (c_uint32 * 2)(), c_int()
+    ax.GetFrontProcess(process)
+    ax.GetProcessPID(process, byref(pid))
+    return pid.value
 
 
-def focus_on_finder():
+def finder():
     found = send(
         objc.objc_getClass(b"NSRunningApplication"), "runningApplicationsWithBundleIdentifier:",
         text("com.apple.finder"), types=[c_void_p],
     )
-    finder = send(found, "firstObject")
-    if finder:
-        app = ax.AXUIElementCreateApplication(send(finder, "processIdentifier", result=c_int))
+    return send(send(found, "firstObject"), "processIdentifier", result=c_int)
+
+
+def focus(pid):
+    """Give an app the keyboard."""
+    if pid:
+        app = ax.AXUIElementCreateApplication(pid)
         ax.AXUIElementSetAttributeValue(app, text("AXFrontmost"), TRUE)
         cf.CFRelease(app)
+
+
+def just_clicked():
+    """Did you just click, or let go of a key like Cmd, as in Cmd+Tab?"""
+    return min(cg.CGEventSourceSecondsSinceLastEventType(0, kind) for kind in (MOUSE_UP, MODIFIER)) < 1.5
 
 
 class Window:
@@ -270,16 +274,10 @@ class Window:
         cf.CFRelease(value)
         return answer
 
-    def frame(self, element):
-        frame = []
-        for name, kind in (("AXPosition", POINT), ("AXSize", SIZE)):
-            pair, value = Pair(), self.get(element, name)
-            if not value:
-                return None
-            ax.AXValueGetValue(value, kind, byref(pair))
-            cf.CFRelease(value)
-            frame += [pair.a, pair.b]
-        return frame
+    def number_of(self, element):
+        number = c_uint32()
+        ax._AXUIElementGetWindow(element, byref(number))
+        return number.value
 
     def siblings(self):
         """Return the app's windows that it lists now. The caller owns them."""
@@ -299,9 +297,8 @@ class Window:
         """
         if self.element:
             return self.element
-        shape = window_info(self.number)[2]
         for element in self.siblings():
-            if not self.element and self.frame(element) == [shape.x, shape.y, shape.width, shape.height]:
+            if not self.element and self.number_of(element) == self.number:
                 self.element = element
             else:
                 cf.CFRelease(element)
@@ -309,15 +306,9 @@ class Window:
             raise MacError("couldn't reach the window")
         return self.element
 
-    def is_front(self):
-        return self.flag(self.app, "AXFrontmost")
-
-    def show_app(self):
-        self.set("AXFrontmost", TRUE, self.app)
-
     def bring_to_front(self):
         ax.AXUIElementPerformAction(self.find(), text("AXRaise"))
-        self.show_app()
+        focus(window_info(self.number)[0])
 
     def is_minimized(self):
         return self.flag(self.find(), "AXMinimized")
@@ -336,10 +327,6 @@ class Window:
             time.sleep(0.1)
         time.sleep(0.3)  # The animation.
 
-    def restore(self):
-        """The opposite of minimize."""
-        self.set("AXMinimized", FALSE)
-
     def move(self, x, y, width, height, element=None):
         # Position first, so that the size isn't limited by the old display. Then again, because
         # the new size can push the window from its place.
@@ -357,15 +344,14 @@ class Window:
     def move_siblings(self, display, x, y):
         """Bring the app's other windows back too, such as a question that popped up over there."""
         for element in self.siblings():
-            frame = self.frame(element)
-            if frame and display.holds(Rect(*frame)):
-                with contextlib.suppress(MacError):
-                    self.move(x, y, frame[2], frame[3], element)
+            with contextlib.suppress(MacError):
+                frame = window_info(self.number_of(element))[2]
+                if display.holds(frame):
+                    self.move(x, y, frame.width, frame.height, element)
             cf.CFRelease(element)
 
     def close(self):
         for thing in (self.element, self.app):
             if thing:
-                with contextlib.suppress(OSError):
-                    cf.CFRelease(thing)
+                cf.CFRelease(thing)
         self.element = self.app = None

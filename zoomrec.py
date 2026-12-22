@@ -79,11 +79,11 @@ def loudest_peak(inputs, source):
     return 0.0
 
 
-def look(client, source):
+def look(client, source, filled=0.05):
     """Return a tiny copy of what OBS sees, or None if it sees no window.
 
     Where OBS sees nothing, its picture is transparent, not black. So a dark meeting still counts
-    as a picture. The Mac's menu bar alone (3%) doesn't.
+    as a picture. The Mac's menu bar alone (3%) doesn't, so by default 5% must be filled.
     """
     width, height = 64, 36
     try:
@@ -93,7 +93,7 @@ def look(client, source):
     # The pixels start at byte 8. Each is red, green, blue, alpha, and alpha 0 is transparent.
     pixels = base64.b64decode(shot.split(",")[1])[8 : 8 + width * height * 4]
     solid = sum(alpha > 127 for alpha in pixels[3::4])
-    return pixels if solid > 0.05 * width * height else None
+    return pixels if solid > filled * width * height else None
 
 
 def clock(seconds):
@@ -266,7 +266,7 @@ class Camera:
     def advice(self):
         """What to do when there's no picture."""
         if self.window:
-            return "No picture. Open Zoom's meeting window, and leave its minimal view."
+            return "No picture. Close Mission Control, or open Zoom's meeting window in its normal view."
         return "The picture is black. Leave full screen and go back to Zoom's desktop."
 
     def release(self):
@@ -290,7 +290,7 @@ class Parking:
         self.window = None
         self.home = None  # Where the window was before we moved it.
         self.unseen = 0  # How many looks in a row the window was out of sight.
-        self.was_front = False
+        self.user = 0  # The app that you used last, other than Zoom.
 
     def open(self):
         mac.ask_for_control()
@@ -308,15 +308,19 @@ class Parking:
                 if not number:
                     return
                 self.window = mac.Window(number)
-            _, seen, frame = mac.window_info(number)
-            front = self.window.is_front()
-            clicked, self.was_front = front and not self.was_front, front
+            zoom, seen, frame = mac.window_info(number)
+            app = mac.front_app()
+            front = app == zoom
+            if app and not front:
+                self.user = app
             if seen:
                 self.window.find()  # Get hold of it now. Once it's hidden, macOS may not show it to us.
             self.unseen = 0 if seen else self.unseen + 1
             if self.display.holds(frame) and not self.window.is_minimized():
-                if clicked:
-                    self.bring_back()
+                if not self.home or front and mac.just_clicked():  # No home: macOS put it there.
+                    self.bring_back(activate=front)
+                elif front:  # Zoom did that by itself, for example to show a reminder.
+                    mac.focus(self.user)
             elif self.unseen >= 2:  # Not only passing by, as when you swipe between desktops.
                 self.park(front)
 
@@ -328,48 +332,47 @@ class Parking:
         with contextlib.suppress(mac.MacError):
             self.window.find()
             return
-        user = mac.Focus()
         with contextlib.suppress(mac.MacError):
-            self.window.show_app()
+            mac.focus(mac.window_info(number)[0])
             time.sleep(1)  # Switching desktops.
             self.window.find()
-        user.give_back()
+        mac.focus(self.user)
 
     def park(self, front):
-        user = None
-        if self.window.is_full_screen():
-            user = mac.Focus()
+        full_screen = self.window.is_full_screen()
+        if full_screen:
             self.window.leave_full_screen()  # This shows Zoom for a moment.
-        self.home = mac.window_info(self.window.number)[2]
-        there = self.display.bounds()
+        frame, there = mac.window_info(self.window.number)[2], self.display.bounds()
+        if not self.display.holds(frame):
+            self.home = frame
         self.window.move(
             there.x, there.y + 30,  # Below the menu bar.
-            min(self.home.width, there.width), min(self.home.height, there.height - 30),
+            min(frame.width, there.width), min(frame.height, there.height - 30),
         )
         if self.window.is_minimized():
-            self.window.restore()
-        if front:  # Otherwise clicking Zoom in the Dock wouldn't change anything.
-            mac.focus_on_finder()
-        elif user:
-            user.give_back()
-        self.was_front = self.window.is_front()
+            self.window.set("AXMinimized", mac.FALSE)
+        if front:  # Otherwise what you type goes to a window that you can't see.
+            mac.focus(mac.finder())
+        elif full_screen:
+            mac.focus(self.user)
         self.unseen = 0
 
-    def bring_back(self, activate=True):
+    def bring_back(self, activate):
         home = self.home or mac.Rect(60, 60, 1200, 750)
         self.window.move(home.x, home.y, home.width, home.height)
         self.window.move_siblings(self.display, home.x + 60, home.y + 60)
         for _ in range(3 if activate else 0):
             time.sleep(0.4)  # Switching desktops takes a moment, and can put another app in front.
-            if mac.window_info(self.window.number)[1] and self.window.is_front():
+            zoom, seen, _ = mac.window_info(self.window.number)
+            if seen and mac.front_app() == zoom:
                 break
             self.window.bring_to_front()
 
     def forget(self):
         if self.window:
             self.window.close()
-        self.window = None
-        self.unseen, self.was_front = 0, False
+        self.window = self.home = None
+        self.unseen = 0
 
     def close(self):
         if self.display:
@@ -384,15 +387,15 @@ class Parking:
 class Still:
     """The last good picture, in a layer under the live one.
 
-    macOS gives OBS an empty picture while Mission Control is open. This layer shows through it,
-    so the recording holds the last picture for those seconds instead of turning black.
+    While Mission Control is open, Zoom's picture shrinks or disappears. Then this layer goes on
+    top, so the recording holds the last picture for those seconds.
     """
 
     def __init__(self, client, source):
         self.client = client
         self.source = source
         self.folder = None
-        self.on = False
+        self.on = self.on_top = False
 
     def add(self):
         """Put the layer in OBS's current scene, right under the source and in the same place."""
@@ -421,7 +424,8 @@ class Still:
         layer = self.client.create_input(scene, STILL, "image_source", settings, True).scene_item_id
         self.client.set_scene_item_transform(scene, layer, place)
         self.client.set_scene_item_index(scene, layer, item["sceneItemIndex"])
-        self.on = True
+        self.layer, self.index = (scene, layer), item["sceneItemIndex"]
+        self.on, self.on_top = True, False
 
     def look(self):
         """Like look(), but also keep the picture if it's good. OBS reloads the file by itself."""
@@ -433,9 +437,13 @@ class Still:
         }
         with contextlib.suppress(OBSSDKRequestError):  # Nothing to save.
             self.client.send("SaveSourceScreenshot", request)
-        pixels = look(self.client, self.source)
+        pixels = look(self.client, self.source, 0.95)  # The whole window, not a shrunken one.
         if pixels and new.exists():  # Good after saving, so good while saving.
             new.replace(self.folder / "still.jpg")  # In one step, so OBS never reads half a file.
+        if self.on_top == bool(pixels):
+            self.on_top = not pixels
+            with contextlib.suppress(OBSSDKRequestError):  # Someone removed the layer.
+                self.client.set_scene_item_index(*self.layer, self.index + self.on_top)
         return pixels
 
     def remove(self):

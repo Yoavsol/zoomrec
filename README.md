@@ -35,7 +35,7 @@ Press **Ctrl+E** to stop early. The recording is still saved.
   and `zoomrec` warns you after 15 seconds. Minimizing it is fine.
 - **Zoom's minimal view** isn't recorded. The recording holds the last picture until you leave it.
 - **Mission Control** while Zoom is on your screen: the recording holds the last picture until you
-  close it. The sound continues. If Zoom stays frozen afterwards, `zoomrec` restarts the capture,
+  close it. You may see the picture shrink for a moment first. The sound continues. If Zoom stays frozen afterwards, `zoomrec` restarts the capture,
   which can drop about half a second of sound.
 - **Without the Accessibility permission,** the picture can freeze while you can't see Zoom. See
   [Setup](#allow-zoomrec-to-move-zooms-window).
@@ -121,7 +121,9 @@ you changed it.
 - **Don't** hide Zoom with `Cmd+H`, or use its minimal view. The picture stops until you open it again.
 
 **Where did Zoom go?** When you leave Zoom's desktop or minimize it, its window waits on the invisible
-display. Click Zoom in the Dock to bring it back. When the recording ends, it comes back by itself.
+display. Click Zoom in the Dock or use `Cmd+Tab` to bring it back. When the recording ends, it comes
+back by itself. If Zoom comes to the front without you, for example to show a reminder, its window stays
+there and you keep typing in your own app.
 
 If you leave Zoom's own full screen, you'll see its desktop for about half a second, and Zoom is a
 normal window from then on.
@@ -151,7 +153,7 @@ records without the broken part:
 
 - **The invisible display stops working:** `zoomrec` says so when it starts. Until it's fixed, keep Zoom
   on the desktop you're using. Covering it with other windows is fine. This is the only part that uses
-  a macOS feature that Apple doesn't document, and it's all in `zoomrec_mac.py`.
+  macOS features that Apple doesn't document, and it's all in `zoomrec_mac.py`.
 
 ## Good to know
 

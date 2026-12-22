@@ -24,18 +24,21 @@ def test_warns_once_per_loss():
     assert alarm.should_warn(now=130)
 
 
+def screenshot(solid_rows):
+    """What OBS sends for a black picture that fills this many of the 36 rows."""
+    solid_black, transparent = b"\0\0\0\xff", b"\0\0\0\0"
+    pixels = solid_black * 64 * solid_rows + transparent * 64 * (36 - solid_rows)
+    tiff = b"II*\0" + b"\0" * 4 + pixels + b"the TIFF's tags"
+    return SimpleNamespace(image_data="data:image/tiff;base64," + base64.b64encode(tiff).decode())
+
+
 @pytest.mark.parametrize(
     "solid_rows, expected",
     [(0, False), (1, False), (4, True), (36, True)],  # 1 row is the Mac's menu bar alone.
 )
 def test_a_black_window_is_a_picture_but_an_empty_one_is_not(solid_rows, expected):
-    solid_black, transparent = b"\0\0\0\xff", b"\0\0\0\0"
-    pixels = solid_black * 64 * solid_rows + transparent * 64 * (36 - solid_rows)
-    tiff = b"II*\0" + b"\0" * 4 + pixels + b"the TIFF's tags"
     client = Mock()
-    client.get_source_screenshot.return_value.image_data = (
-        "data:image/tiff;base64," + base64.b64encode(tiff).decode()
-    )
+    client.get_source_screenshot.return_value = screenshot(solid_rows)
     assert (look(client, "Zoom") is not None) is expected
 
 
@@ -202,19 +205,24 @@ def test_the_held_picture_sits_right_under_zoom(bounds, width):
     assert not camera.still.folder.exists()
 
 
-def test_the_held_picture_is_never_an_empty_one(monkeypatch, tmp_path):
-    camera = Camera(fake_obs(ZOOM_WINDOWS), "Zoom")
-    still = camera.still
-    still.on, still.folder = True, tmp_path
+def test_mission_control_shows_the_last_whole_picture(tmp_path):
+    still = zoomrec.Still(Mock(), "Zoom")
+    still.on, still.folder, still.layer, still.index = True, tmp_path, ("Scene", 5), 3
 
     def save(request, data):
         Path(data["imageFilePath"]).write_text(picture)
 
     still.client.send.side_effect = save
-    for picture, seen in [("meeting", b"pixels"), ("empty", None)]:
-        monkeypatch.setattr(zoomrec, "look", lambda client, source: seen)
-        assert still.look() == seen
-    assert (tmp_path / "still.jpg").read_text() == "meeting"
+    for picture, rows in [("whole", 36), ("shrunken", 32), ("nearly gone", 3), ("empty", 0)]:
+        still.client.get_source_screenshot.return_value = screenshot(rows)
+        assert bool(still.look()) is (rows == 36)
+    assert (tmp_path / "still.jpg").read_text() == "whole"
+    still.client.set_scene_item_index.assert_called_once_with("Scene", 5, 4)  # Over the live one.
+
+    picture = "whole again"
+    still.client.get_source_screenshot.return_value = screenshot(36)
+    still.look()
+    still.client.set_scene_item_index.assert_called_with("Scene", 5, 3)
 
 
 def run_watch(monkeypatch, seconds, hidden=False, window=7):
@@ -282,8 +290,9 @@ class FakeWindow:
     def __init__(self, number=7):
         self.number, self.frame = number, self.HOME
         self.seen = self.front = True
-        self.minimized = self.full_screen = False
-        self.activated = self.shown = 0
+        self.clicked = self.minimized = self.full_screen = False
+        self.activated = 0
+        self.focused = []  # The apps that zoomrec gave the keyboard to.
         self.found = False
         self.home_is_main = False
 
@@ -291,13 +300,6 @@ class FakeWindow:
         if not self.found and self.home_is_main and not self.seen:
             raise mac.MacError("couldn't reach the window")
         self.found = True
-
-    def show_app(self):
-        self.shown += 1
-        self.seen = True
-
-    def is_front(self):
-        return self.front
 
     def is_minimized(self):
         return self.minimized
@@ -309,7 +311,8 @@ class FakeWindow:
     def leave_full_screen(self):
         self.full_screen = False
 
-    def restore(self):
+    def set(self, name, value):
+        assert name == "AXMinimized"
         self.minimized = False
 
     def move(self, *frame):
@@ -325,14 +328,24 @@ class FakeWindow:
         pass
 
 
+ZOOM, YOURS, FINDER = 1, 2, 3  # Apps.
+
+
 @pytest.fixture
 def zoom(monkeypatch):
     window = FakeWindow()
+
+    def focus(app):
+        window.focused.append(app)
+        window.front = app == ZOOM
+        window.seen = window.seen or window.front
+
     monkeypatch.setattr(mac, "Window", lambda number: setattr(window, "number", number) or window)
-    monkeypatch.setattr(mac, "window_info", lambda number: (1, window.seen, window.frame))
-    monkeypatch.setattr(mac, "focus_on_finder", lambda: setattr(window, "front", False))
-    window.focus = Mock()
-    monkeypatch.setattr(mac, "Focus", lambda: window.focus)
+    monkeypatch.setattr(mac, "window_info", lambda number: (ZOOM, window.seen, window.frame))
+    monkeypatch.setattr(mac, "front_app", lambda: ZOOM if window.front else YOURS)
+    monkeypatch.setattr(mac, "just_clicked", lambda: window.clicked)
+    monkeypatch.setattr(mac, "finder", lambda: FINDER)
+    monkeypatch.setattr(mac, "focus", focus)
     return window
 
 
@@ -356,9 +369,21 @@ def test_zoom_is_parked_when_you_leave_it_and_comes_back_when_you_click_it(parki
     for _ in range(5):
         parking.tick(7)
     assert zoom.frame.x == 1470
-    zoom.front = True  # You clicked it in the Dock.
+    zoom.front = True  # Zoom did this by itself, to show a reminder.
+    parking.tick(7)
+    assert (zoom.frame.x, zoom.focused) == (1470, [YOURS])
+    zoom.front = zoom.clicked = True  # You clicked it in the Dock.
     parking.tick(7)
     assert zoom.frame.x == 0
+
+
+def test_two_windows_of_the_same_size_are_told_apart(monkeypatch):
+    monkeypatch.setattr(mac, "cf", Mock())
+    window = object.__new__(mac.Window)
+    window.number, window.element = 7, None
+    window.siblings = lambda: ["home window", "meeting"]
+    window.number_of = {"home window": 9, "meeting": 7}.get
+    assert window.find() == "meeting"
 
 
 def test_zoom_is_parked_even_if_its_home_window_is_the_main_one(parking, zoom):
@@ -369,13 +394,13 @@ def test_zoom_is_parked_even_if_its_home_window_is_the_main_one(parking, zoom):
     assert zoom.frame.x == 1470
 
 
-@pytest.mark.parametrize("home_is_main, shown", [(True, 1), (False, 0)])
-def test_starting_from_a_full_screen_terminal(parking, zoom, home_is_main, shown):
+@pytest.mark.parametrize("home_is_main, focused", [(True, [ZOOM, YOURS]), (False, [])])
+def test_starting_from_a_full_screen_terminal(parking, zoom, home_is_main, focused):
     zoom.home_is_main, zoom.seen, zoom.front, zoom.found = home_is_main, False, False, False
     parking.forget()
     parking.reach(7)
     assert zoom.found
-    assert (zoom.shown, zoom.focus.give_back.call_count) == (shown, shown)
+    assert zoom.focused == focused
 
 
 def test_zoom_stays_when_other_windows_only_cover_it(parking, zoom):
@@ -389,8 +414,8 @@ def test_a_minimized_zoom_is_parked_and_can_be_clicked_again(parking, zoom):
     zoom.minimized, zoom.seen = True, False  # Zoom is still the front app.
     parking.tick(7)
     parking.tick(7)
-    assert not zoom.minimized and not zoom.front and zoom.frame.x == 1470
-    zoom.front = True
+    assert not zoom.minimized and zoom.focused == [FINDER] and zoom.frame.x == 1470
+    zoom.front = zoom.clicked = True
     parking.tick(7)
     assert zoom.frame.x == 0
 
@@ -400,13 +425,23 @@ def test_leaving_zooms_own_full_screen_gives_you_back_your_app(parking, zoom):
     parking.tick(7)
     parking.tick(7)
     assert zoom.frame.x == 1470
-    zoom.focus.give_back.assert_called_once()
+    assert zoom.focused == [YOURS]
 
 
-def test_a_new_meeting_never_stays_on_the_invisible_display(parking, zoom):
-    zoom.frame = mac.Rect(1500, 1000, 900, 600)  # It opened there by itself.
+@pytest.mark.parametrize("front", [True, False])
+def test_a_window_that_macos_put_on_the_invisible_display_comes_back(parking, zoom, front):
+    zoom.frame, zoom.front = mac.Rect(1500, 1000, 900, 600), front
     parking.tick(8)
-    assert zoom.frame.x == 60
+    assert (zoom.frame.x, zoom.activated) == (60, 0)  # Without taking over your screen.
+
+
+def test_parking_twice_keeps_the_way_home(parking, zoom):
+    for _ in range(2):
+        zoom.minimized, zoom.seen = True, False
+        parking.tick(7)
+        parking.tick(7)
+    parking.close()
+    assert zoom.frame.x == 0
 
 
 def test_zoom_is_back_when_the_recording_ends(parking, zoom):
