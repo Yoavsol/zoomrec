@@ -123,8 +123,7 @@ you changed it.
 - **To make Zoom disappear,** press its yellow button or `Cmd+H`. The recording goes on. Only Zoom's
   home window stays, if it was open.
 
-**Muting your Mac** doesn't mute the recording. But Zoom turns your Mac's sound back on when someone
-talks. To keep it silent, turn the volume all the way down instead.
+**Muting your Mac** doesn't mute the recording.
 
 **Where did Zoom go?** When you leave Zoom's desktop or put Zoom away, its window waits on the invisible
 display. Click Zoom in the Dock or use `Cmd+Tab` to bring it back. When the recording ends, it comes
